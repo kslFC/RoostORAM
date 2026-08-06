@@ -5,6 +5,11 @@ import java.nio.ByteBuffer;
 import com.google.common.primitives.Bytes;
 import com.google.common.primitives.Ints;
 
+/**
+ * クライアント/サーバ間のメッセージヘッダを扱う補助クラス。
+ *
+ * すべての通信は type(4byte) + payload length(4byte) + payload の形式で送る。
+ */
 public class MessageUtility {
 	
 	public static final int ORAM_INIT = 1;//initialize server
@@ -14,12 +19,14 @@ public class MessageUtility {
 	public static final int ORAM_READBLOCK = 5;//read block
 	
 	   public static ByteBuffer createTypeReceiveBuffer() {
+	        // ヘッダだけを受信するための固定長buffer。
 	        // 4 for type
 	        // 4 for size
 	        return ByteBuffer.allocate(4 + 4);
 	    }
 	   
 	public static int[] parseTypeAndLength(ByteBuffer b) {
+	        // 受信した8byteヘッダから、メッセージ種別とpayload長を取り出す。
 	        int[] typeAndLength = new int[2];
 
 	        byte[] messageTypeBytes = new byte[4];
@@ -38,6 +45,7 @@ public class MessageUtility {
 	    }
 	 
 	public static byte[] createMessageHeaderBytes(int messageType, int messageSize) {
+        // 送信用ヘッダをbyte配列で作る。payloadと結合する場合に使う。
         byte[] messageTypeBytes = Ints.toByteArray(messageType);
         byte[] messageLengthBytes = Ints.toByteArray(messageSize);
 
@@ -45,6 +53,7 @@ public class MessageUtility {
     }
 	
 	public static ByteBuffer createMessageHeaderBuffer(int messageType, int messageSize) {
+        // payloadなしのメッセージや、ByteBufferで直接送る場合に使う。
         byte[] messageTypeBytes = Ints.toByteArray(messageType);
         byte[] messageLengthBytes = Ints.toByteArray(messageSize);
 
@@ -52,4 +61,3 @@ public class MessageUtility {
     }
 	
 }
-

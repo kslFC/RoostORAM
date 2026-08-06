@@ -5,12 +5,15 @@ import java.util.Arrays;
 import com.google.common.primitives.Bytes;
 import com.google.common.primitives.Ints;
 
+/**
+ * BucketとBucketMetadataを通信可能なbyte列へ変換するクラス。
+ *
+ * サーバとの通信ではJavaオブジェクトをそのまま送らず、bucket id・metadata・bucket dataを
+ * 固定順序で連結したbyte配列として送受信する。
+ */
 public class ByteSerialize {
-	/*
-	 * transform object to byte array
-	 * transform byte array to object
-	 */
 	public byte[] metadataSerialize(BucketMetadata meta){
+		// read_counter、meta_buf、valid_bitsを順番に連結する。
 		byte[] read_counter_bytes = Ints.toByteArray(meta.getRead_counter());
 		int[] meta_buf = meta.getMeta_buf();
 		byte[] meta_buf_bytes = Ints.toByteArray(meta_buf[0]);
@@ -25,6 +28,7 @@ public class ByteSerialize {
 	}
 	
 	public BucketMetadata metadataFromSerialize(byte[] metaBytes){
+		// metadataSerialize()と同じ順序でbyte列を読み戻す。
 		int startIndex = 0;
 		int read_counter = Ints.fromByteArray(Arrays.copyOfRange(metaBytes, startIndex, startIndex+4));
 		startIndex += 4;
@@ -41,6 +45,7 @@ public class ByteSerialize {
 	}
 	
 	public byte[] bucketSerialize(Bucket bucket){
+		// bucket id、metadata、全block dataをまとめて1つのpayloadにする。
 		byte[] bucket_id_bytes = Ints.toByteArray(bucket.getId());
 		byte[] meta_bytes = metadataSerialize(bucket.getBucket_meta());		
 		byte[] returndata = Bytes.concat(bucket_id_bytes,meta_bytes,bucket.getBucket_data());
@@ -49,6 +54,7 @@ public class ByteSerialize {
 	}
 	
 	public Bucket bucketFromSerialize(byte[] serialized){
+		// bucketSerialize()で作ったpayloadからBucketを復元する。
 		int startIndex = 0;
 		int id = Ints.fromByteArray(Arrays.copyOfRange(serialized, startIndex, 4));
 		startIndex += 4;
@@ -60,4 +66,3 @@ public class ByteSerialize {
 		return bucket;
 	}
 }
-

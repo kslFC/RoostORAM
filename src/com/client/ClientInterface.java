@@ -2,6 +2,11 @@ package com.client;
 
 import com.ringoram.BucketMetadata;
 
+/**
+ * Ring ORAMクライアントが備える主要操作。
+ *
+ * Client.javaでは、このinterfaceを通じて通常READ、定期evict、early reshuffleを実装する。
+ */
 public interface ClientInterface {
 
 	/*when read or write block, first read path from server

@@ -2,6 +2,11 @@ package com.ringoram;
 
 import java.util.Random;
 
+/**
+ * ORAMで使う乱数と木構造の補助計算。
+ *
+ * ランダムleaf、bucket内offset順列、dummy offset選択、evict対象path生成を担当する。
+ */
 public class MathUtility {
 	
 	Random rnd_generator;
@@ -11,6 +16,7 @@ public class MathUtility {
 	}
 	
 	public int getRandomLeaf(){
+		// 0..LEAF_COUNT-1のローカルleaf番号を返す。呼び出し側でLEAF_STARTを足す。
 		int randomLeaf = rnd_generator.nextInt(Configs.LEAF_COUNT);
 		return randomLeaf;
 	}
@@ -20,6 +26,7 @@ public class MathUtility {
 	 }
 	
 	public  int[] get_random_permutation(int len) {
+		// bucket内の実ブロック/dummy配置を隠すため、offset順列をランダム化する。
 		int permutation[] = new int[len];
 	    Two_random random_list[] = new Two_random[len];
 	    int i;
@@ -38,6 +45,7 @@ public class MathUtility {
 	}
 	
 	public int get_random_dummy(byte valid_bits[], int offsets[]) {
+		// Ring ORAMの通常READで、まだ有効なdummy offsetを1つ選ぶ。
 	    for (int i = Configs.REAL_BLOCK_COUNT;i < (Configs.Z);i++) {
 	        if (valid_bits[offsets[i]] == (byte)1){
 	            return offsets[i];
@@ -48,6 +56,7 @@ public class MathUtility {
 	}
 	
 	public int gen_reverse_lexicographic(int g, int bucket_count, int tree_height) {
+		// evict_gから、reverse lexicographic順でevict対象pathのleafを作る。
 	    int i, pos = 0;
 	    for (i = 0;i < tree_height - 1;i++) {
 	        pos = pos * 2 + (g & 0x01) + 1;

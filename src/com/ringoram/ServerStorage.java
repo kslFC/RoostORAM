@@ -9,13 +9,18 @@ import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 
+/**
+ * サーバ側bucketのファイル保存を担当する薄い永続化層。
+ *
+ * 各bucketはConfigs.STORAGE_PATH + bucketIdのファイルにJavaオブジェクトとして保存される。
+ */
 public class ServerStorage {
 
 	public ServerStorage(){
 		
 	}
 	
-	//write bucket to file, a bucket in a file
+	// bucketを1ファイルとして保存する。WRITEBUCKETや初期化時に使う。
 	public void set_bucket(int id,Bucket bkt) throws IOException{
 		String dst = Configs.STORAGE_PATH + id;
 		File f = new File(dst);
@@ -36,7 +41,7 @@ public class ServerStorage {
         }
 	}
 	
-	//get bucket from the storage
+	// bucket IDに対応するファイルを読み、Bucketオブジェクトとして復元する。
 	public Bucket get_bucket(int id) throws IOException{
 		String dst = Configs.STORAGE_PATH + id;
 		Bucket bucket = new Bucket();

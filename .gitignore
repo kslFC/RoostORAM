@@ -1,0 +1,12 @@
+.DS_Store
+*.class
+
+# Large Word2Vec models are required only when regenerating experiment vectors.
+/models/
+/src/lib/*.bin
+
+# Generated build outputs and duplicate runtime data.
+/com/
+/bin/data/
+/src/com/example/target/
+/src/com/example/*.jar

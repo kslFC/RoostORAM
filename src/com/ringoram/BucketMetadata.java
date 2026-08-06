@@ -2,6 +2,12 @@ package com.ringoram;
 
 import java.io.Serializable;
 
+/**
+ * bucketの配置情報と読み取り状態を保持するメタデータ。
+ *
+ * meta_bufの前半は実ブロック枠に入っているblockIndex、後半はbucket_data内の
+ * offset順列を表す。valid_bitsは各offsetがまだ読めるかどうかを示す。
+ */
 public class BucketMetadata implements Serializable{
 	/**
 	 * bucket meta data
@@ -22,6 +28,7 @@ public class BucketMetadata implements Serializable{
 	private byte[] valid_bits;
 	
 	public BucketMetadata(){
+		// 初期状態では全offsetを有効にし、実ブロック枠は後でinit_block_index()で空にする。
 		this.read_counter = 0;
 		this.meta_buf = new int[Configs.REAL_BLOCK_COUNT + Configs.Z];
 		this.valid_bits = new byte[Configs.Z];		
@@ -37,12 +44,14 @@ public class BucketMetadata implements Serializable{
 	}
 	
 	public void init_block_index(){
+		// -1は実ブロックが入っていないdummy枠であることを示す。
 		for(int i=0;i<Configs.REAL_BLOCK_COUNT;i++){
 			meta_buf[i] = -1;
 		}
 	}
 	
 	public int[] get_block_index(){
+		// 実ブロック枠に対応するblockIndexだけを切り出して返す。
 		int[] add = new int[Configs.REAL_BLOCK_COUNT];
 		for(int i=0;i<Configs.REAL_BLOCK_COUNT;i++){
 			add[i] = meta_buf[i];
@@ -51,6 +60,7 @@ public class BucketMetadata implements Serializable{
 	}
 	
 	public void set_offset(int[] offset){
+		// bucket_data上の物理offset順列をメタデータ後半へ保存する。
 		for(int i = 0;i<Configs.Z;i++){
 			meta_buf[Configs.REAL_BLOCK_COUNT + i] = offset[i];
 		}
@@ -65,14 +75,17 @@ public class BucketMetadata implements Serializable{
 	}
 	
 	public void add_meta_readcounter(){
+		// bucket内のdummy消費量を推定するためのread counter。
 		this.read_counter += 1;
 	}
 	
 	public void set_meta_validbit(int id){
+		// 読まれたoffsetを無効化し、同じdummy/real blockの再利用を避ける。
 		this.valid_bits[id] = (byte)0;
 	}
 	
 	public void set_blockIndex_bit(int index, int blockIndex){
+		// write_bucket時に、実ブロック枠へ新しいblockIndexを書き込む。
 		if(index<Configs.REAL_BLOCK_COUNT){
 			meta_buf[index] = blockIndex;
 		}else{

@@ -11,11 +11,17 @@ import java.util.Random;
  * @param stash_list: relate block to bucket
  * @param counter: block count that can place into bucket
  */
+/**
+ * クライアント側stash。
+ *
+ * stash_hashはblockIndexから即座にブロックを探すために使い、
+ * stash_list/counterは「どのbucketに書き戻せるブロックが何個あるか」を管理する。
+ */
 public class Stash {
 	private Map<Integer,Block> stash_hash;
 	private List<List<Block>> stash_list;
 	private int[] counter;
-	
+
 	public Stash(){
 		this.counter = new int[Configs.BUCKET_COUNT];
 		this.stash_hash = new HashMap<Integer,Block>();
@@ -25,33 +31,102 @@ public class Stash {
 			this.stash_list.add(bucket_i);
 		}
 	}
-	
+
 	public void add(Block blk){
+		// 同じblockIndexの重複追加は避け、stash hit判定が一意になるようにする。
 		if(!stash_hash.containsKey(blk.getBlockIndex())){
+			blk.setEvictCount(Configs.DEFAULT_DELAYED_EVICT_COUNT);
 			stash_hash.put(blk.getBlockIndex(), blk);
 			stash_list.get(blk.getLeaf_id()).add(blk);
 			for (int pos = blk.getLeaf_id();pos>=0;pos = (pos - 1) >> 1) {
-				//bucket in path counter++ because the block can place into this bucket
+				// leafからrootまでの各bucketに、このブロックを書き戻せる可能性がある。
 	            counter[pos]++;
 	            if (pos == 0)
 	                break;
 	        }
 		}
 	}
-	
+
 	public Block find_by_blockIndex(int blockIndex){
+		// READ前のstash hit判定で使う。
 		if(!stash_hash.containsKey(blockIndex)){
 	        return null;
 	    }
 	    return stash_hash.get(blockIndex);
 	}
-	
-	//remove proper blocks in stash that can place into the bucket to block_list
+
+	public int size() {
+		return stash_hash.size();
+	}
+
+	public List<Block> blocksSnapshot() {
+		return new ArrayList<Block>(stash_hash.values());
+	}
+
+	public boolean update_leaf_id(int blockIndex, int newLeafId) {
+		// READ後の再割り当てでleafが変わった場合、対応するcounterも更新する。
+		if (!stash_hash.containsKey(blockIndex)) {
+			return false;
+		}
+		if (newLeafId < Configs.LEAF_START || newLeafId >= Configs.BUCKET_COUNT) {
+			throw new IllegalArgumentException("newLeafId out of range: " + newLeafId);
+		}
+
+		Block block = stash_hash.get(blockIndex);
+		int oldLeafId = block.getLeaf_id();
+		if (oldLeafId == newLeafId) {
+			return true;
+		}
+
+		if (oldLeafId >= 0 && oldLeafId < Configs.BUCKET_COUNT) {
+			boolean removed = stash_list.get(oldLeafId).remove(block);
+			if (removed) {
+				for (int pos = oldLeafId; pos >= 0; pos = (pos - 1) >> 1) {
+					counter[pos]--;
+					if (pos == 0)
+						break;
+				}
+			}
+		}
+
+		block.setLeaf_id(newLeafId);
+		stash_list.get(newLeafId).add(block);
+		for (int pos = newLeafId; pos >= 0; pos = (pos - 1) >> 1) {
+			counter[pos]++;
+			if (pos == 0)
+				break;
+		}
+		return true;
+	}
+
+	public boolean remove_by_blockIndex(int blockIndex) {
+		Block block = stash_hash.get(blockIndex);
+		if (block == null) {
+			return false;
+		}
+		int leafId = block.getLeaf_id();
+		if (leafId >= 0 && leafId < Configs.BUCKET_COUNT) {
+			boolean removed = stash_list.get(leafId).remove(block);
+			if (removed) {
+				for (int pos = leafId; pos >= 0; pos = (pos - 1) >> 1) {
+					counter[pos]--;
+					if (pos == 0) {
+						break;
+					}
+				}
+			}
+		}
+		stash_hash.remove(blockIndex);
+		return true;
+	}
+
+	// bucket_idに配置可能なstash内ブロックを最大max個取り出す。
 	public int remove_by_bucket(int bucket_id, int max, Block[] block_list){
 		int remove = remove_by_bucket_helper(bucket_id, max, 0, block_list);
 		return remove;
 	}
 	public int remove_by_bucket_helper(int bucket_id, int len, int start, Block[] block_list){
+		// bucketの部分木をたどり、対象bucketに置けるleafを持つブロックだけを削除する。
 		int delete_now=0;
 	    int delete_max=0;
 	    Block block;
@@ -59,6 +134,7 @@ public class Stash {
 	        return 0;
 	    }
 	    if (bucket_id >= Configs.LEAF_START) {
+            // leaf bucketでは、そのleafに割り当てられているブロックを直接取り出す。
 	        delete_now = counter[bucket_id];
 	        delete_max = min(delete_now, len);
 	        for (int j = 0;j < delete_max;j++) {
@@ -75,6 +151,7 @@ public class Stash {
 	        return delete_max;
 	    }
 	    int random = get_random(2);
+	    // 内部bucketでは左右部分木をランダム順に探索し、配置の偏りを減らす。
 	    int left, right;
 	    if (random > 0) {
 	        left = 2 * bucket_id + 1;
@@ -99,9 +176,9 @@ public class Stash {
 	}
 	public int get_random(int range) {//return randombytes_uniform(range);
 		Random ra =new Random();
-		return ra.nextInt(range);	
+		return ra.nextInt(range);
 	 }
-	
+
 	public Map<Integer, Block> getStash_hash() {
 		return stash_hash;
 	}
@@ -121,6 +198,7 @@ public class Stash {
 		this.counter = counter;
 	}
     public void showStash() {
+        // 実験ログ用に、現在stashにあるblockIndexを表示する。
         System.out.println();
         for (Integer key : stash_hash.keySet()) {
             System.out.println(key + " block in the stash");

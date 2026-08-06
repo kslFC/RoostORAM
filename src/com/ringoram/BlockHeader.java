@@ -1,5 +1,10 @@
 package com.ringoram;
 
+/**
+ * ブロックIDとleaf IDだけを保持する旧設計用のヘッダクラス。
+ *
+ * 現在の主要実装ではBlockクラスに同じ情報を直接持たせている。
+ */
 public class BlockHeader {
 	private int blockIndex;
 	private int leafId;
