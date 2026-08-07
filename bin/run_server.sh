@@ -5,5 +5,5 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 PROJECT_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 cd "$PROJECT_ROOT" || exit 1
 
-# bin 配下のコンパイル済み Server クラスをバックグラウンド実行する。
-java -cp bin:bin/lib/guava-33.0.0-jre.jar com.server.Server &
+# 通常ログは破棄し、例外などの標準エラーだけ端末へ残す。
+java -cp bin:bin/lib/guava-33.0.0-jre.jar com.server.Server >/dev/null &

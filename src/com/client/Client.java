@@ -431,6 +431,8 @@ import java.io.BufferedInputStream;
 import java.io.DataInputStream;
 import java.io.FileInputStream;
 import java.io.IOException;
+import java.io.OutputStream;
+import java.io.PrintStream;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -1560,6 +1562,24 @@ public class Client implements ClientInterface {
         return f;
     }
 
+    private static double nanosToMillis(long nanos) {
+        return nanos / 1_000_000.0;
+    }
+
+    private static double medianMillis(long[] sortedNanos) {
+        int n = sortedNanos.length;
+        if ((n & 1) == 1) {
+            return nanosToMillis(sortedNanos[n / 2]);
+        }
+        return nanosToMillis(sortedNanos[n / 2 - 1] + sortedNanos[n / 2]) / 2.0;
+    }
+
+    private static double percentileMillis(long[] sortedNanos, double percentile) {
+        int index = (int) Math.ceil(percentile * sortedNanos.length) - 1;
+        index = Math.max(0, Math.min(index, sortedNanos.length - 1));
+        return nanosToMillis(sortedNanos[index]);
+    }
+
 	 /**
 	  * 実験 main:
 	 * 1) data/0.bin～data/23.bin を ORAMへWRITE
@@ -1606,7 +1626,7 @@ public class Client implements ClientInterface {
 
         int nBlocks = 24;
         String dataDir = "data"; // 例: data/0.bin
-        int readIterations = 200;
+        int readIterations = 100;
         int currentGroup = 0;
         double transitionProbability = 0.20;
         int[][] accessGroups = {
@@ -1617,6 +1637,16 @@ public class Client implements ClientInterface {
         int[] groupReadCount = new int[accessGroups.length];
         int[] groupStashHitCount = new int[accessGroups.length];
         int transitionCount = 0;
+        long[] readLatenciesNs = new long[readIterations];
+        long[] hitLatenciesNs = new long[readIterations];
+        long[] missLatenciesNs = new long[readIterations];
+        int measuredHitCount = 0;
+        int measuredMissCount = 0;
+
+        // 詳細ログを捨て、READ処理時間へ端末出力待ちが混ざらないようにする。
+        PrintStream resultOut = System.out;
+        PrintStream silentOut = new PrintStream(OutputStream.nullOutputStream());
+        System.setOut(silentOut);
 
         Random rand = new Random(42L);
         Client client = new Client(useLsh, useCache);
@@ -1624,7 +1654,6 @@ public class Client implements ClientInterface {
         if (useLsh) {
             client.buildLshLeafClustersAuto(dataDir, nBlocks);
         }
-        client.printBinHashes(dataDir, nBlocks);
         System.out.println("[EXPERIMENT] mode=" + experimentMode
                 + " lsh=" + useLsh
                 + " cache=" + useCache
@@ -1639,12 +1668,8 @@ public class Client implements ClientInterface {
                 byte[] blk = loadBinAsBlockData(path);
                 client.oblivious_access(i, OPERATION.ORAM_ACCESS_WRITE, blk);
 
-                System.out.println("[WRITE] block=" + i
-                        + " len=" + blk.length
-                        + " head16=" + headHex(blk, 16)
-                        + " firstFloats=" + Arrays.toString(firstFloatsLittleEndian(blk, 6)));
             } catch (Exception e) {
-                System.out.println("[WRITE] failed to load: " + path);
+                System.err.println("[WRITE] failed to load: " + path);
                 e.printStackTrace();
             }
         }
@@ -1669,50 +1694,79 @@ public class Client implements ClientInterface {
             int[] group = accessGroups[currentGroup];
             int blockId = group[rand.nextInt(group.length)];
             byte[] dummy = new byte[Configs.BLOCK_DATA_LEN];
+
+            // ウォームアップを設けず、1回目のREADから処理全体を計測する。
+            long readStartNs = System.nanoTime();
             byte[] data = client.oblivious_access(blockId, OPERATION.ORAM_ACCESS_READ, dummy);
+            long readLatencyNs = System.nanoTime() - readStartNs;
+            readLatenciesNs[t] = readLatencyNs;
+
             groupReadCount[currentGroup]++;
             if (client.wasLastAccessStashHit()) {
                 groupStashHitCount[currentGroup]++;
-            }
-
-            // stash可視化（必要なら）
-            client.stash.showStash();
-
-            if (data != null) {
-                System.out.println("[READ] iter=" + t
-                        + " group=" + currentGroup
-                        + " block=" + blockId
-                        + " len=" + data.length
-                        + " head16=" + headHex(data, 16)
-                        + " firstFloats=" + Arrays.toString(firstFloatsLittleEndian(data, 6)));
+                hitLatenciesNs[measuredHitCount++] = readLatencyNs;
             } else {
-                System.out.println("[READ] iter=" + t
-                        + " group=" + currentGroup
-                        + " block=" + blockId
-                        + " data: null");
+                missLatenciesNs[measuredMissCount++] = readLatencyNs;
             }
-        }
 
-        System.out.println("[SUMMARY] mode=" + experimentMode
-                + " lsh=" + useLsh
-                + " cache=" + useCache);
-        System.out.println("[SUMMARY] totalReads=" + client.getReadCount()
-                + " stashHits=" + client.getStashHitCount()
-                + " serverReads=" + client.getServerReadCount()
-                + " stashHitRate=" + String.format("%.4f",
-                        client.getReadCount() == 0 ? 0.0
-                                : (double) client.getStashHitCount() / client.getReadCount())
-                + " transitions=" + transitionCount);
-        for (int groupId = 0; groupId < accessGroups.length; groupId++) {
-            double groupHitRate = groupReadCount[groupId] == 0 ? 0.0
-                    : (double) groupStashHitCount[groupId] / groupReadCount[groupId];
-            System.out.println("[SUMMARY-GROUP] group=" + groupId
-                    + " blocks=" + Arrays.toString(accessGroups[groupId])
-                    + " reads=" + groupReadCount[groupId]
-                    + " stashHits=" + groupStashHitCount[groupId]
-                    + " stashHitRate=" + String.format("%.4f", groupHitRate));
+            if (data == null) {
+                System.err.println("[READ-ERROR] iter=" + t + " block=" + blockId + " data=null");
+            }
         }
 
         client.close();
+        silentOut.close();
+        System.setOut(resultOut);
+
+        long totalReadNs = 0L;
+        for (long latency : readLatenciesNs) totalReadNs += latency;
+        long[] sortedReadLatenciesNs = Arrays.copyOf(readLatenciesNs, readLatenciesNs.length);
+        Arrays.sort(sortedReadLatenciesNs);
+
+        resultOut.println("[SUMMARY] mode=" + experimentMode
+                + " lsh=" + useLsh
+                + " cache=" + useCache);
+        resultOut.println("[SUMMARY] totalReads=" + client.getReadCount()
+                + " stashHits=" + client.getStashHitCount()
+                + " serverReads=" + client.getServerReadCount()
+                + " stashHitRate=" + String.format(java.util.Locale.ROOT, "%.4f",
+                        client.getReadCount() == 0 ? 0.0
+                                : (double) client.getStashHitCount() / client.getReadCount())
+                + " transitions=" + transitionCount);
+        resultOut.println("[LATENCY] scope=readOnly warmupReads=0 measuredReads=" + readIterations
+                + " totalMs=" + String.format(java.util.Locale.ROOT, "%.3f", nanosToMillis(totalReadNs))
+                + " meanMs=" + String.format(java.util.Locale.ROOT, "%.3f",
+                        nanosToMillis(totalReadNs) / readIterations)
+                + " medianMs=" + String.format(java.util.Locale.ROOT, "%.3f",
+                        medianMillis(sortedReadLatenciesNs))
+                + " p95Ms=" + String.format(java.util.Locale.ROOT, "%.3f",
+                        percentileMillis(sortedReadLatenciesNs, 0.95))
+                + " p99Ms=" + String.format(java.util.Locale.ROOT, "%.3f",
+                        percentileMillis(sortedReadLatenciesNs, 0.99)));
+
+        if (measuredHitCount > 0) {
+            long hitTotalNs = 0L;
+            for (int i = 0; i < measuredHitCount; i++) hitTotalNs += hitLatenciesNs[i];
+            resultOut.println("[LATENCY-HIT] reads=" + measuredHitCount
+                    + " meanMs=" + String.format(java.util.Locale.ROOT, "%.3f",
+                            nanosToMillis(hitTotalNs) / measuredHitCount));
+        }
+        if (measuredMissCount > 0) {
+            long missTotalNs = 0L;
+            for (int i = 0; i < measuredMissCount; i++) missTotalNs += missLatenciesNs[i];
+            resultOut.println("[LATENCY-MISS] reads=" + measuredMissCount
+                    + " meanMs=" + String.format(java.util.Locale.ROOT, "%.3f",
+                            nanosToMillis(missTotalNs) / measuredMissCount));
+        }
+
+        for (int groupId = 0; groupId < accessGroups.length; groupId++) {
+            double groupHitRate = groupReadCount[groupId] == 0 ? 0.0
+                    : (double) groupStashHitCount[groupId] / groupReadCount[groupId];
+            resultOut.println("[SUMMARY-GROUP] group=" + groupId
+                    + " blocks=" + Arrays.toString(accessGroups[groupId])
+                    + " reads=" + groupReadCount[groupId]
+                    + " stashHits=" + groupStashHitCount[groupId]
+                    + " stashHitRate=" + String.format(java.util.Locale.ROOT, "%.4f", groupHitRate));
+        }
     }
 }
