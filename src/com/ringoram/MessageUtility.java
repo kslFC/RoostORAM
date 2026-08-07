@@ -17,6 +17,7 @@ public class MessageUtility {
 	public static final int ORAM_READBUCKET = 3;//read bucket
 	public static final int ORAM_WRITEBUCKET = 4;//write bucket
 	public static final int ORAM_READBLOCK = 5;//read block
+	public static final int ORAM_READBLOCKS_PREFETCH = 6;//read one independent block from each bucket
 	
 	   public static ByteBuffer createTypeReceiveBuffer() {
 	        // ヘッダだけを受信するための固定長buffer。

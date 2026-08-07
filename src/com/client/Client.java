@@ -1012,8 +1012,8 @@ public class Client implements ClientInterface {
      * ORAMアクセスの中心処理。
      *
      * READではstashを先に確認し、hitならサーバへ行かずに返す。
-     * miss時はLSHモードならpath全体をstashへ読み込み、baselineならRing ORAM本来の
-     * 各bucket 1ブロック読みを行う。READ後のnewLeafはLSHまたはランダムで再割り当てする。
+     * miss時はbaselineが従来の目的ブロック+dummy読み、LSHが各bucketから
+     * 有効な実ブロックを優先して1個ずつprefetchする。READ後のnewLeafは再割り当てする。
      */
     public byte[] oblivious_access(int blockIndex, OPERATION op, byte[] newdata) {
         requestID++;
@@ -1049,10 +1049,9 @@ public class Client implements ClientInterface {
             }
             serverReadCount++;
             if (useLshLeafAssignment) {
-                // LSH実験用: path全体を読み、同じpathの実ブロックをstashへ入れる。
-                read_full_path_to_stash(position);
+                // 各bucketから1個だけ読み、目的外でも有効な実ブロックならstashへprefetchする。
+                read_path_prefetch_real(position, blockIndex);
             } else {
-                // baseline: 各bucketから目的ブロックまたはdummyを1つずつ読む。
                 read_path(position, blockIndex);
             }
             block = stash.find_by_blockIndex(blockIndex);
@@ -1133,6 +1132,71 @@ public class Client implements ClientInterface {
         for (int pos_run = pathID; pos_run >= 0; pos_run = (pos_run - 1) >> 1) {
             read_bucket(pos_run);
             if (pos_run == 0) break;
+        }
+    }
+
+    public void read_path_prefetch_real(int pathID, int targetBlockIndex) {
+        BucketMetadata[] metaList = get_metadata(pathID);
+        int[] readOffsets = new int[Configs.HEIGHT];
+        int[] selectedBlockIds = new int[Configs.HEIGHT];
+        Arrays.fill(selectedBlockIds, -1);
+
+        for (int i = 0, posRun = pathID; posRun >= 0; posRun = (posRun - 1) >> 1, i++) {
+            BucketMetadata meta = metaList[i];
+            int[] blockIndexes = meta.get_block_index();
+            int[] offsets = meta.get_offset();
+            byte[] validBits = meta.getValid_bits();
+
+            // 目的ブロックを最優先し、なければそのbucketの有効な実ブロックを1個選ぶ。
+            int selectedSlot = -1;
+            for (int slot = 0; slot < Configs.REAL_BLOCK_COUNT; slot++) {
+                int offset = offsets[slot];
+                if (blockIndexes[slot] == targetBlockIndex && validBits[offset] == (byte) 1) {
+                    selectedSlot = slot;
+                    break;
+                }
+            }
+            if (selectedSlot < 0) {
+                for (int slot = 0; slot < Configs.REAL_BLOCK_COUNT; slot++) {
+                    int offset = offsets[slot];
+                    if (blockIndexes[slot] >= 0 && validBits[offset] == (byte) 1) {
+                        selectedSlot = slot;
+                        break;
+                    }
+                }
+            }
+
+            if (selectedSlot >= 0) {
+                readOffsets[i] = offsets[selectedSlot];
+                selectedBlockIds[i] = blockIndexes[selectedSlot];
+            } else {
+                readOffsets[i] = math.get_random_dummy(validBits, offsets);
+            }
+            if (posRun == 0) break;
+        }
+
+        byte[] request = Ints.toByteArray(pathID);
+        for (int offset : readOffsets) {
+            request = Bytes.concat(request, Ints.toByteArray(offset));
+        }
+        byte[] header = MessageUtility.createMessageHeaderBytes(
+                MessageUtility.ORAM_READBLOCKS_PREFETCH, request.length);
+        byte[] response = sendAndGetMessage(
+                ByteBuffer.wrap(Bytes.concat(header, request)),
+                MessageUtility.ORAM_READBLOCKS_PREFETCH);
+
+        int expectedLength = Configs.HEIGHT * Configs.BLOCK_DATA_LEN;
+        if (response == null || response.length != expectedLength) {
+            throw new IllegalStateException("Invalid prefetch response length: "
+                    + (response == null ? -1 : response.length));
+        }
+        for (int i = 0; i < Configs.HEIGHT; i++) {
+            int blockId = selectedBlockIds[i];
+            if (blockId >= 0 && blockId < position_map.length) {
+                int start = i * Configs.BLOCK_DATA_LEN;
+                byte[] blockData = Arrays.copyOfRange(response, start, start + Configs.BLOCK_DATA_LEN);
+                stash.add(new Block(blockId, position_map[blockId], blockData));
+            }
         }
     }
 
