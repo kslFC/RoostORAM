@@ -572,6 +572,16 @@ public class Client implements ClientInterface {
         return serverReadCount;
     }
 
+    /** 初期配置の内部処理を実験統計や定期evictの進行状態から切り離す。 */
+    public void resetExperimentState() {
+        readCount = 0;
+        stashHitCount = 0;
+        serverReadCount = 0;
+        lastAccessStashHit = false;
+        evict_count = 0;
+        evict_g = 0;
+    }
+
     public boolean wasLastAccessStashHit() {
         return lastAccessStashHit;
     }
@@ -1126,6 +1136,20 @@ public class Client implements ClientInterface {
         }
     }
 
+    /**
+     * 空のサーバへ初期WRITEされたLSHブロックを、計測開始前に確実に配置する。
+     * leafからrootへ書くことで、leafであふれたブロックを祖先bucketへ収容する。
+     */
+    public void finalizeLshInitialPlacement() {
+        for (int bucketId = Configs.BUCKET_COUNT - 1; bucketId >= 0 && stash.size() > 0; bucketId--) {
+            write_bucket(bucketId);
+        }
+        if (stash.size() != 0) {
+            throw new IllegalStateException(
+                    "LSH initial placement failed: remaining stash blocks=" + stash.size());
+        }
+    }
+
     public BucketMetadata[] get_metadata(int pathID) {
         // サーバからpath上の全bucketメタデータをまとめて取得する。
         byte[] pos = Ints.toByteArray(pathID);
@@ -1673,6 +1697,14 @@ public class Client implements ClientInterface {
                 e.printStackTrace();
             }
         }
+
+
+        // LSHの初期WRITEは通常の遅延evictを動かさないため、空の木へ明示的に全ブロックを配置する。
+        // 初期配置に失敗した状態でREADを続行するとposition mapとの不整合になるため、例外で中止する。
+        if (useLsh) {
+            client.finalizeLshInitialPlacement();
+        }
+        client.resetExperimentState();
 
         // READ loop: 最初は特定群にアクセスし、一定確率で別の群へ遷移する。
         System.out.println("[GROUP-START] group=" + currentGroup

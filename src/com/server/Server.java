@@ -278,7 +278,6 @@ public class Server {
     private final ServerStorage storage;
     private final ByteSerialize seria;
 
-    private volatile boolean initedServer = false;
 
     // 初期化要求が複数来ても、bucket初期化が二重に走らないようにする。
     private final Lock initLock = new ReentrantLock();
@@ -408,15 +407,10 @@ public class Server {
     }
 
     private byte[] handleInit() {
-        // 全bucketを空状態に初期化する。二重初期化はlockで抑止する。
+        // 各実験を独立させるため、ORAM_INITのたびに全bucketを空状態へ戻す。
         initLock.lock();
         try {
-            if (!initedServer) {
-                initServer();
-                initedServer = true;
-            } else {
-                System.out.println("server had been initialized!");
-            }
+            initServer();
         } finally {
             initLock.unlock();
         }
