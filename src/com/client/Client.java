@@ -438,6 +438,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.channels.AsynchronousChannelGroup;
 import java.nio.channels.AsynchronousSocketChannel;
+import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Random;
@@ -1809,9 +1810,25 @@ public class Client implements ClientInterface {
                 default:
                     System.out.println("[ERROR] unknown mode: " + args[0]);
                     System.out.println("Usage: ./run_client.sh "
-                            + "{baseline-cache|baseline-no-cache|lsh-cache|lsh-no-cache}");
+                            + "{baseline-cache|baseline-no-cache|lsh-cache|lsh-no-cache} [accessSeed]");
                     return;
             }
+        }
+
+        // seed未指定時は試行ごとに新しい値を生成する。表示された値を第2引数へ
+        // 渡せば、同じアクセス系列を別モードでも再現できる。
+        long accessSeed;
+        if (args.length > 1) {
+            try {
+                accessSeed = Long.parseLong(args[1]);
+            } catch (NumberFormatException e) {
+                System.out.println("[ERROR] accessSeed must be a signed 64-bit integer: " + args[1]);
+                System.out.println("Usage: ./run_client.sh "
+                        + "{baseline-cache|baseline-no-cache|lsh-cache|lsh-no-cache} [accessSeed]");
+                return;
+            }
+        } else {
+            accessSeed = new SecureRandom().nextLong();
         }
 
         int nBlocks = 24;
@@ -1838,7 +1855,7 @@ public class Client implements ClientInterface {
         PrintStream silentOut = new PrintStream(OutputStream.nullOutputStream());
         System.setOut(silentOut);
 
-        Random rand = new Random(42L);
+        Random rand = new Random(accessSeed);
         Client client = new Client(useLsh, useCache);
         client.initServer();
         if (useLsh) {
@@ -1849,7 +1866,7 @@ public class Client implements ClientInterface {
                 + " cache=" + useCache
                 + " readIterations=" + readIterations
                 + " transitionProbability=" + transitionProbability
-                + " accessSeed=42");
+                + " accessSeed=" + accessSeed);
 
         // 事前生成 .bin をORAMへWRITEする。WRITE時のleafはランダムに決める。
         for (int i = 0; i < nBlocks; i++) {
@@ -1923,7 +1940,8 @@ public class Client implements ClientInterface {
 
         resultOut.println("[SUMMARY] mode=" + experimentMode
                 + " lsh=" + useLsh
-                + " cache=" + useCache);
+                + " cache=" + useCache
+                + " accessSeed=" + accessSeed);
         resultOut.println("[SUMMARY] totalReads=" + client.getReadCount()
                 + " stashHits=" + client.getStashHitCount()
                 + " serverReads=" + client.getServerReadCount()

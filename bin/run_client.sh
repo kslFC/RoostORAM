@@ -1,6 +1,7 @@
 #!/bin/sh
 # 実験用クライアントを起動するスクリプト。
 # モードは baseline-cache / baseline-no-cache / lsh-cache / lsh-no-cache から選ぶ。
+# 第2引数を省略するとアクセスseedを自動生成し、指定すると同じアクセス列を再現する。
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 PROJECT_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 cd "$PROJECT_ROOT" || exit 1
