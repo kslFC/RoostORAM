@@ -506,8 +506,8 @@ public class Server {
     }
 
     private byte[] handleReadBlocksPrefetch(ByteBuffer message) throws IOException {
-        if (message == null || message.remaining() < (4 + Configs.HEIGHT * 4)) {
-            return new byte[Configs.HEIGHT * Configs.BLOCK_DATA_LEN];
+        if (message == null || message.remaining() < (4 + Configs.HEIGHT * 4 + 8)) {
+            return new byte[2 * Configs.BLOCK_DATA_LEN];
         }
 
         byte[] posBytes = new byte[4];
@@ -521,15 +521,26 @@ public class Server {
             readOffsets[i] = Ints.fromByteArray(offsetBytes);
         }
 
-        // 通信量を一定にするため、各bucketの取得結果を常にHEIGHT個ぶん個別に返す。
-        byte[] response = new byte[Configs.HEIGHT * Configs.BLOCK_DATA_LEN];
+        byte[] targetLevelBytes = new byte[4];
+        byte[] prefetchLevelBytes = new byte[4];
+        message.get(targetLevelBytes);
+        message.get(prefetchLevelBytes);
+        int targetLevel = Ints.fromByteArray(targetLevelBytes);
+        int prefetchLevel = Ints.fromByteArray(prefetchLevelBytes);
+
+        // targetと類似候補の2枠だけを固定長で返し、残りのbucketではdummyだけを消費する。
+        byte[] response = new byte[2 * Configs.BLOCK_DATA_LEN];
         for (int posRun = position, i = 0; posRun >= 0; posRun = (posRun - 1) >> 1, i++) {
             Bucket bucket = storage.get_bucket(posRun);
             int offset = readOffsets[i];
             if (offset >= 0 && offset < Configs.Z) {
                 byte[] blockData = bucket.getBlock(offset);
-                System.arraycopy(blockData, 0, response,
-                        i * Configs.BLOCK_DATA_LEN, Configs.BLOCK_DATA_LEN);
+                if (i == targetLevel) {
+                    System.arraycopy(blockData, 0, response, 0, Configs.BLOCK_DATA_LEN);
+                } else if (i == prefetchLevel) {
+                    System.arraycopy(blockData, 0, response,
+                            Configs.BLOCK_DATA_LEN, Configs.BLOCK_DATA_LEN);
+                }
                 bucket.reset_valid_bits(offset);
                 bucket.add_read_counter();
                 storage.set_bucket(posRun, bucket);

@@ -488,6 +488,7 @@ public class Client implements ClientInterface {
     private boolean lastAccessStashHit;
     private String[] lshLeafMedoids;
     private int[] lshLeafMedoidLeafIds;
+    private final String[] blockLshHashes;
 
     @SuppressWarnings("rawtypes")
     public Client() {
@@ -512,6 +513,7 @@ public class Client implements ClientInterface {
         this.lastAccessStashHit = false;
         this.lshLeafMedoids = null;
         this.lshLeafMedoidLeafIds = null;
+        this.blockLshHashes = new String[Configs.BLOCK_COUNT];
 
         this.stash = new Stash();
         this.seria = new ByteSerialize();
@@ -870,6 +872,9 @@ public class Client implements ClientInterface {
                 byte[] data = loadBinAsBlockData(path);
                 String hash = computeHashFromData(data);
                 if (hash != null) {
+                    if (i < blockLshHashes.length) {
+                        blockLshHashes[i] = hash;
+                    }
                     hashes[hashCount] = hash;
                     blockIds[hashCount] = i;
                     hashCount++;
@@ -1012,8 +1017,8 @@ public class Client implements ClientInterface {
      * ORAMアクセスの中心処理。
      *
      * READではstashを先に確認し、hitならサーバへ行かずに返す。
-     * miss時はbaselineが従来の目的ブロック+dummy読み、LSHが各bucketから
-     * 有効な実ブロックを優先して1個ずつprefetchする。READ後のnewLeafは再割り当てする。
+     * miss時はbaselineが従来の目的ブロック+dummy読み、LSHが目的ブロックに加えて
+     * hashが最も近い実ブロックを最大1個prefetchする。READ後のnewLeafは再割り当てする。
      */
     public byte[] oblivious_access(int blockIndex, OPERATION op, byte[] newdata) {
         requestID++;
@@ -1049,7 +1054,7 @@ public class Client implements ClientInterface {
             }
             serverReadCount++;
             if (useLshLeafAssignment) {
-                // 各bucketから1個だけ読み、目的外でも有効な実ブロックならstashへprefetchする。
+                // 各bucketから1スロット読み、目的ブロックと最類似候補1個だけを個別に返す。
                 read_path_prefetch_real(position, blockIndex);
             } else {
                 read_path(position, blockIndex);
@@ -1138,65 +1143,92 @@ public class Client implements ClientInterface {
     public void read_path_prefetch_real(int pathID, int targetBlockIndex) {
         BucketMetadata[] metaList = get_metadata(pathID);
         int[] readOffsets = new int[Configs.HEIGHT];
-        int[] selectedBlockIds = new int[Configs.HEIGHT];
-        Arrays.fill(selectedBlockIds, -1);
+        int targetLevel = -1;
+        int targetOffset = -1;
 
-        for (int i = 0, posRun = pathID; posRun >= 0; posRun = (posRun - 1) >> 1, i++) {
+        // まず目的ブロックの階層を確定する。同じbucketから2スロット読まないためにも使う。
+        for (int i = 0; i < Configs.HEIGHT; i++) {
             BucketMetadata meta = metaList[i];
-            int[] blockIndexes = meta.get_block_index();
-            int[] offsets = meta.get_offset();
-            byte[] validBits = meta.getValid_bits();
-
-            // 目的ブロックを最優先し、なければそのbucketの有効な実ブロックを1個選ぶ。
-            int selectedSlot = -1;
             for (int slot = 0; slot < Configs.REAL_BLOCK_COUNT; slot++) {
-                int offset = offsets[slot];
-                if (blockIndexes[slot] == targetBlockIndex && validBits[offset] == (byte) 1) {
-                    selectedSlot = slot;
+                int offset = meta.get_offset()[slot];
+                if (meta.get_block_index()[slot] == targetBlockIndex
+                        && meta.getValid_bits()[offset] == (byte) 1) {
+                    targetLevel = i;
+                    targetOffset = offset;
                     break;
                 }
             }
-            if (selectedSlot < 0) {
+            if (targetLevel >= 0) break;
+        }
+
+        int prefetchLevel = -1;
+        int prefetchOffset = -1;
+        int prefetchBlockId = -1;
+        int bestDistance = Integer.MAX_VALUE;
+        String targetHash = targetBlockIndex >= 0 && targetBlockIndex < blockLshHashes.length
+                ? blockLshHashes[targetBlockIndex] : null;
+
+        // 目的ブロックとは別bucketにある候補から、hashのHamming距離が最小の1個だけを選ぶ。
+        if (targetHash != null) {
+            for (int i = 0; i < Configs.HEIGHT; i++) {
+                if (i == targetLevel) continue;
+                BucketMetadata meta = metaList[i];
                 for (int slot = 0; slot < Configs.REAL_BLOCK_COUNT; slot++) {
-                    int offset = offsets[slot];
-                    if (blockIndexes[slot] >= 0 && validBits[offset] == (byte) 1) {
-                        selectedSlot = slot;
-                        break;
+                    int blockId = meta.get_block_index()[slot];
+                    int offset = meta.get_offset()[slot];
+                    if (blockId < 0 || blockId >= blockLshHashes.length
+                            || blockId == targetBlockIndex
+                            || meta.getValid_bits()[offset] != (byte) 1
+                            || blockLshHashes[blockId] == null
+                            || stash.find_by_blockIndex(blockId) != null) {
+                        continue;
+                    }
+                    int distance = hammingDistance(targetHash, blockLshHashes[blockId]);
+                    if (distance < bestDistance) {
+                        bestDistance = distance;
+                        prefetchLevel = i;
+                        prefetchOffset = offset;
+                        prefetchBlockId = blockId;
                     }
                 }
             }
+        }
 
-            if (selectedSlot >= 0) {
-                readOffsets[i] = offsets[selectedSlot];
-                selectedBlockIds[i] = blockIndexes[selectedSlot];
+        for (int i = 0; i < Configs.HEIGHT; i++) {
+            BucketMetadata meta = metaList[i];
+            if (i == targetLevel) {
+                readOffsets[i] = targetOffset;
+            } else if (i == prefetchLevel) {
+                readOffsets[i] = prefetchOffset;
             } else {
-                readOffsets[i] = math.get_random_dummy(validBits, offsets);
+                readOffsets[i] = math.get_random_dummy(meta.getValid_bits(), meta.get_offset());
             }
-            if (posRun == 0) break;
         }
 
         byte[] request = Ints.toByteArray(pathID);
         for (int offset : readOffsets) {
             request = Bytes.concat(request, Ints.toByteArray(offset));
         }
+        request = Bytes.concat(request, Ints.toByteArray(targetLevel), Ints.toByteArray(prefetchLevel));
         byte[] header = MessageUtility.createMessageHeaderBytes(
                 MessageUtility.ORAM_READBLOCKS_PREFETCH, request.length);
         byte[] response = sendAndGetMessage(
                 ByteBuffer.wrap(Bytes.concat(header, request)),
                 MessageUtility.ORAM_READBLOCKS_PREFETCH);
 
-        int expectedLength = Configs.HEIGHT * Configs.BLOCK_DATA_LEN;
+        int expectedLength = 2 * Configs.BLOCK_DATA_LEN;
         if (response == null || response.length != expectedLength) {
             throw new IllegalStateException("Invalid prefetch response length: "
                     + (response == null ? -1 : response.length));
         }
-        for (int i = 0; i < Configs.HEIGHT; i++) {
-            int blockId = selectedBlockIds[i];
-            if (blockId >= 0 && blockId < position_map.length) {
-                int start = i * Configs.BLOCK_DATA_LEN;
-                byte[] blockData = Arrays.copyOfRange(response, start, start + Configs.BLOCK_DATA_LEN);
-                stash.add(new Block(blockId, position_map[blockId], blockData));
-            }
+        if (targetLevel >= 0) {
+            byte[] targetData = Arrays.copyOfRange(response, 0, Configs.BLOCK_DATA_LEN);
+            stash.add(new Block(targetBlockIndex, position_map[targetBlockIndex], targetData));
+        }
+        if (prefetchLevel >= 0) {
+            byte[] prefetchData = Arrays.copyOfRange(
+                    response, Configs.BLOCK_DATA_LEN, 2 * Configs.BLOCK_DATA_LEN);
+            stash.add(new Block(prefetchBlockId, position_map[prefetchBlockId], prefetchData));
         }
     }
 
