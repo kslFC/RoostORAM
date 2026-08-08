@@ -1117,7 +1117,12 @@ public class Client implements ClientInterface {
                 int position_new;
                 if (useLshLeafAssignment) {
                     long phaseStart = System.nanoTime();
-                    String readHash = computeHashFromData(readData);
+                    // .binから事前計算済みのhashを再利用し、READごとの256超平面計算を避ける。
+                    String readHash = blockIndex >= 0 && blockIndex < blockLshHashes.length
+                            ? blockLshHashes[blockIndex] : null;
+                    if (readHash == null) {
+                        readHash = computeHashFromData(readData);
+                    }
                     position_new = chooseLeafFromHashOrRandom(readHash);
                     leafAssignmentNanos += System.nanoTime() - phaseStart;
                     System.out.println("[LSH-READ] blockIndex=" + blockIndex
@@ -1408,22 +1413,26 @@ public class Client implements ClientInterface {
             }
         }
 
-        Set<Integer> attempted = new HashSet<Integer>();
-        int singleEvictCount = 0;
-        while (singleEvictCount < Configs.MAX_SINGLE_EVICT_PER_ACCESS) {
-            Block candidate = selectDelayedEvictCandidate(accessedBlockIndex, attempted);
-            if (candidate == null) {
-                break;
-            }
-            attempted.add(candidate.getBlockIndex());
-            singleEvictAttempts++;
-            if (single_evict_block(candidate)) {
-                singleEvictSuccesses++;
-                singleEvictCount++;
-            } else {
-                // bucketが満杯などで失敗した場合は、次回以降に再試行する。
-                candidate.setEvictCount(0);
-                singleEvictCount++;
+        // stashに余裕がある間は期限切れブロックも保持し、再アクセスによるhitを優先する。
+        if (stash.size() > Configs.SOFT_STASH_LIMIT) {
+            Set<Integer> attempted = new HashSet<Integer>();
+            int singleEvictCount = 0;
+            while (singleEvictCount < Configs.MAX_SINGLE_EVICT_PER_ACCESS
+                    && stash.size() > Configs.SOFT_STASH_LIMIT) {
+                Block candidate = selectDelayedEvictCandidate(accessedBlockIndex, attempted);
+                if (candidate == null) {
+                    break;
+                }
+                attempted.add(candidate.getBlockIndex());
+                singleEvictAttempts++;
+                if (single_evict_block(candidate)) {
+                    singleEvictSuccesses++;
+                    singleEvictCount++;
+                } else {
+                    // bucketが満杯などで失敗した場合は、次回以降に再試行する。
+                    candidate.setEvictCount(0);
+                    singleEvictCount++;
+                }
             }
         }
 

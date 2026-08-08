@@ -42,6 +42,7 @@ public class Configs {
 
 	// LSHモードの遅延evict用設定。baselineは従来のSHUFFLE_RATE evictを使う。
 	public static int DEFAULT_DELAYED_EVICT_COUNT = 5;
+	public static int SOFT_STASH_LIMIT = 12;
 	public static int HARD_STASH_LIMIT = 18;
 	public static int MAX_SINGLE_EVICT_PER_ACCESS = 1;
 	
