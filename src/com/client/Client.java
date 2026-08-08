@@ -489,6 +489,16 @@ public class Client implements ClientInterface {
     private String[] lshLeafMedoids;
     private int[] lshLeafMedoidLeafIds;
     private final String[] blockLshHashes;
+    private long prefetchReadNanos;
+    private long leafAssignmentNanos;
+    private long delayedEvictNanos;
+    private long refreshCheckNanos;
+    private int singleEvictAttempts;
+    private int singleEvictSuccesses;
+    private int bucketRefreshAttempts;
+    private int bucketRefreshSuccesses;
+    private int fallbackEvictCount;
+    private final int[] requestCounts = new int[7];
 
     @SuppressWarnings("rawtypes")
     public Client() {
@@ -574,6 +584,19 @@ public class Client implements ClientInterface {
         return serverReadCount;
     }
 
+    public long getPrefetchReadNanos() { return prefetchReadNanos; }
+    public long getLeafAssignmentNanos() { return leafAssignmentNanos; }
+    public long getDelayedEvictNanos() { return delayedEvictNanos; }
+    public long getRefreshCheckNanos() { return refreshCheckNanos; }
+    public int getSingleEvictAttempts() { return singleEvictAttempts; }
+    public int getSingleEvictSuccesses() { return singleEvictSuccesses; }
+    public int getBucketRefreshAttempts() { return bucketRefreshAttempts; }
+    public int getBucketRefreshSuccesses() { return bucketRefreshSuccesses; }
+    public int getFallbackEvictCount() { return fallbackEvictCount; }
+    public int getRequestCount(int messageType) {
+        return messageType >= 0 && messageType < requestCounts.length ? requestCounts[messageType] : 0;
+    }
+
     /** 初期配置の内部処理を実験統計や定期evictの進行状態から切り離す。 */
     public void resetExperimentState() {
         readCount = 0;
@@ -582,6 +605,16 @@ public class Client implements ClientInterface {
         lastAccessStashHit = false;
         evict_count = 0;
         evict_g = 0;
+        prefetchReadNanos = 0L;
+        leafAssignmentNanos = 0L;
+        delayedEvictNanos = 0L;
+        refreshCheckNanos = 0L;
+        singleEvictAttempts = 0;
+        singleEvictSuccesses = 0;
+        bucketRefreshAttempts = 0;
+        bucketRefreshSuccesses = 0;
+        fallbackEvictCount = 0;
+        Arrays.fill(requestCounts, 0);
     }
 
     public boolean wasLastAccessStashHit() {
@@ -1026,6 +1059,7 @@ public class Client implements ClientInterface {
 
         Block block = null;
         byte[] readData = null;
+        BucketMetadata[] lshReadMeta = null;
         if (op == OPERATION.ORAM_ACCESS_READ) {
             readCount++;
         }
@@ -1055,7 +1089,9 @@ public class Client implements ClientInterface {
             serverReadCount++;
             if (useLshLeafAssignment) {
                 // 各bucketから1スロット読み、目的ブロックと最類似候補1個だけを個別に返す。
-                read_path_prefetch_real(position, blockIndex);
+                long phaseStart = System.nanoTime();
+                lshReadMeta = read_path_prefetch_real(position, blockIndex);
+                prefetchReadNanos += System.nanoTime() - phaseStart;
             } else {
                 read_path(position, blockIndex);
             }
@@ -1080,8 +1116,10 @@ public class Client implements ClientInterface {
                 readData = block.getData();
                 int position_new;
                 if (useLshLeafAssignment) {
+                    long phaseStart = System.nanoTime();
                     String readHash = computeHashFromData(readData);
                     position_new = chooseLeafFromHashOrRandom(readHash);
+                    leafAssignmentNanos += System.nanoTime() - phaseStart;
                     System.out.println("[LSH-READ] blockIndex=" + blockIndex
                             + " oldLeaf=" + position
                             + " hash=" + readHash
@@ -1104,11 +1142,21 @@ public class Client implements ClientInterface {
             // LSHモードでは評価対象のREAD後だけ、遅延カウントに基づく単体evictを行う。
             // 初期WRITE中に動かすと、後半ブロックだけがstashに残って実験条件が偏る。
             if (op == OPERATION.ORAM_ACCESS_READ) {
+                // stash hitではbucketを消費しないためrefresh確認も不要。
+                // missではprefetch前に取得済みのmetadataへ今回READの+1を加味して判定する。
+                if (!lastAccessStashHit && lshReadMeta != null) {
+                    long refreshStart = System.nanoTime();
+                    refresh_exhausted_buckets(position, lshReadMeta, true);
+                    refreshCheckNanos += System.nanoTime() - refreshStart;
+                }
+                long phaseStart = System.nanoTime();
                 delayed_single_evict_after_access(blockIndex);
+                delayedEvictNanos += System.nanoTime() - phaseStart;
+            } else {
+                // 初期WRITEは従来どおり、処理後のmetadataを取得してdummy枯渇を確認する。
+                BucketMetadata[] meta_list = get_metadata(position);
+                refresh_exhausted_buckets(position, meta_list, false);
             }
-            // READ/WRITEで消費されたdummyを回復する。stashからの書き戻しは行わない。
-            BucketMetadata[] meta_list = get_metadata(position);
-            refresh_exhausted_buckets(position, meta_list);
         } else {
             // baselineは既存通り、一定アクセスごとにpath単位evictを行う。
             evict_count = (evict_count + 1) % Configs.SHUFFLE_RATE;
@@ -1140,7 +1188,7 @@ public class Client implements ClientInterface {
         }
     }
 
-    public void read_path_prefetch_real(int pathID, int targetBlockIndex) {
+    public BucketMetadata[] read_path_prefetch_real(int pathID, int targetBlockIndex) {
         BucketMetadata[] metaList = get_metadata(pathID);
         int[] readOffsets = new int[Configs.HEIGHT];
         int targetLevel = -1;
@@ -1230,6 +1278,7 @@ public class Client implements ClientInterface {
                     response, Configs.BLOCK_DATA_LEN, 2 * Configs.BLOCK_DATA_LEN);
             stash.add(new Block(prefetchBlockId, position_map[prefetchBlockId], prefetchData));
         }
+        return metaList;
     }
 
     /**
@@ -1367,7 +1416,9 @@ public class Client implements ClientInterface {
                 break;
             }
             attempted.add(candidate.getBlockIndex());
+            singleEvictAttempts++;
             if (single_evict_block(candidate)) {
+                singleEvictSuccesses++;
                 singleEvictCount++;
             } else {
                 // bucketが満杯などで失敗した場合は、次回以降に再試行する。
@@ -1383,6 +1434,7 @@ public class Client implements ClientInterface {
                     + " hardLimit=" + Configs.HARD_STASH_LIMIT
                     + " path=" + fallbackPath);
             evict_path(fallbackPath);
+            fallbackEvictCount++;
             evict_g = (evict_g + 1) % Configs.LEAF_COUNT;
         }
     }
@@ -1502,12 +1554,18 @@ public class Client implements ClientInterface {
         }
     }
 
-    private void refresh_exhausted_buckets(int pathID, BucketMetadata[] meta_list) {
+    private void refresh_exhausted_buckets(
+            int pathID, BucketMetadata[] meta_list, boolean metadataCapturedBeforeRead) {
         // LSHモード用のdummy回復処理。stashからのevictはせず、サーバ上の有効ブロックだけを保持する。
         for (int pos_run = pathID, i = 0; pos_run >= 0; pos_run = (pos_run - 1) >> 1, i++) {
-            if (meta_list[i].getRead_counter() >= (Configs.DUMMY_BLOCK_COUNT - 2)) {
+            int effectiveReadCounter = meta_list[i].getRead_counter()
+                    + (metadataCapturedBeforeRead ? 1 : 0);
+            if (effectiveReadCounter >= (Configs.DUMMY_BLOCK_COUNT - 2)) {
                 System.out.println("[BUCKET-REFRESH] pos=" + pos_run);
-                refresh_bucket_preserving_valid_blocks(pos_run);
+                bucketRefreshAttempts++;
+                if (refresh_bucket_preserving_valid_blocks(pos_run)) {
+                    bucketRefreshSuccesses++;
+                }
             }
             if (pos_run == 0) {
                 break;
@@ -1601,6 +1659,9 @@ public class Client implements ClientInterface {
     public byte[] sendAndGetMessage(ByteBuffer requestBuffer, int messageType) {
         // requestを送信し、同じmessageTypeのresponse payloadだけを返す。
         byte[] responseBytes = null;
+        if (messageType >= 0 && messageType < requestCounts.length) {
+            requestCounts[messageType]++;
+        }
         try {
             while (requestBuffer.remaining() > 0) {
                 Future f = mChannel.write(requestBuffer);
@@ -1885,6 +1946,43 @@ public class Client implements ClientInterface {
             resultOut.println("[LATENCY-MISS] reads=" + measuredMissCount
                     + " meanMs=" + String.format(java.util.Locale.ROOT, "%.3f",
                             nanosToMillis(missTotalNs) / measuredMissCount));
+        }
+
+        if (useLsh) {
+            long measuredPhaseNs = client.getPrefetchReadNanos()
+                    + client.getLeafAssignmentNanos()
+                    + client.getDelayedEvictNanos()
+                    + client.getRefreshCheckNanos();
+            long otherNs = Math.max(0L, totalReadNs - measuredPhaseNs);
+            resultOut.println("[LSH-PHASE] prefetchTotalMs="
+                    + String.format(java.util.Locale.ROOT, "%.3f",
+                            nanosToMillis(client.getPrefetchReadNanos()))
+                    + " prefetchMeanMs="
+                    + String.format(java.util.Locale.ROOT, "%.3f",
+                            client.getServerReadCount() == 0 ? 0.0
+                                    : nanosToMillis(client.getPrefetchReadNanos()) / client.getServerReadCount())
+                    + " leafAssignmentTotalMs="
+                    + String.format(java.util.Locale.ROOT, "%.3f",
+                            nanosToMillis(client.getLeafAssignmentNanos()))
+                    + " delayedEvictTotalMs="
+                    + String.format(java.util.Locale.ROOT, "%.3f",
+                            nanosToMillis(client.getDelayedEvictNanos()))
+                    + " refreshTotalMs="
+                    + String.format(java.util.Locale.ROOT, "%.3f",
+                            nanosToMillis(client.getRefreshCheckNanos()))
+                    + " otherMs="
+                    + String.format(java.util.Locale.ROOT, "%.3f", nanosToMillis(otherNs)));
+            resultOut.println("[LSH-MAINTENANCE] singleEvictAttempts=" + client.getSingleEvictAttempts()
+                    + " singleEvictSuccesses=" + client.getSingleEvictSuccesses()
+                    + " bucketRefreshAttempts=" + client.getBucketRefreshAttempts()
+                    + " bucketRefreshSuccesses=" + client.getBucketRefreshSuccesses()
+                    + " fallbackPathEvicts=" + client.getFallbackEvictCount());
+            resultOut.println("[LSH-REQUESTS] getMeta="
+                    + client.getRequestCount(MessageUtility.ORAM_GETMETA)
+                    + " readBlock=" + client.getRequestCount(MessageUtility.ORAM_READBLOCK)
+                    + " prefetchRead=" + client.getRequestCount(MessageUtility.ORAM_READBLOCKS_PREFETCH)
+                    + " readBucket=" + client.getRequestCount(MessageUtility.ORAM_READBUCKET)
+                    + " writeBucket=" + client.getRequestCount(MessageUtility.ORAM_WRITEBUCKET));
         }
 
         for (int groupId = 0; groupId < accessGroups.length; groupId++) {
