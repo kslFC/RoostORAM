@@ -1,430 +1,3 @@
-// package com.client;
-
-// import java.io.IOException;
-// import java.net.InetSocketAddress;
-// import java.nio.ByteBuffer;
-// import java.nio.channels.AsynchronousChannelGroup;
-// import java.nio.channels.AsynchronousSocketChannel;
-// import java.util.Arrays;
-// import java.util.concurrent.ExecutionException;
-// import java.util.concurrent.Executors;
-// import java.util.concurrent.Future;
-// import java.util.Random;
-
-// import com.google.common.primitives.Bytes;
-// import com.google.common.primitives.Ints;
-// import com.ringoram.*;
-// import com.ringoram.Configs.OPERATION;
-
-// public class Client implements ClientInterface {
-
-// 	private static int requestID = 0;
-
-// 	protected InetSocketAddress serverAddress;
-// 	protected AsynchronousChannelGroup mThreadGroup;
-// 	protected AsynchronousSocketChannel mChannel;
-
-// 	private int evict_count;
-// 	private int evict_g;
-// 	private int[] position_map;
-
-// 	Stash stash;
-// 	ByteSerialize seria;
-// 	MathUtility math;
-
-// 	@SuppressWarnings("rawtypes")
-// 	public Client() {
-// 		this.evict_count = 0;
-// 		this.evict_g = 0;
-// 		this.position_map = new int[Configs.BLOCK_COUNT];
-// 		this.stash = new Stash();
-// 		this.seria = new ByteSerialize();
-// 		this.math = new MathUtility();
-// 		// when initializing, assign all block a random path id
-// 		for (int i = 0; i < Configs.BLOCK_COUNT; i++) {
-// 			this.position_map[i] = math.getRandomLeaf() + Configs.LEAF_START;
-// 		}
-// 		// connect to server
-// 		try {
-// 			serverAddress = new InetSocketAddress(Configs.SERVER_HOSTNAME, Configs.SERVER_PORT);
-// 			mThreadGroup = AsynchronousChannelGroup.withFixedThreadPool(Configs.THREAD_FIXED,
-// 					Executors.defaultThreadFactory());
-// 			mChannel = AsynchronousSocketChannel.open(mThreadGroup);
-// 			Future connection = mChannel.connect(serverAddress);
-// 			connection.get();
-// 			System.out.println("client connect to server successful!!");
-// 		} catch (Exception e) {
-// 			e.printStackTrace();
-// 		}
-// 	}
-
-// 	public void initServer() {
-// 		ByteBuffer header = MessageUtility.createMessageHeaderBuffer(MessageUtility.ORAM_INIT, 0);
-// 		byte[] responseBytes = sendAndGetMessage(header, MessageUtility.ORAM_INIT);
-// 		System.out.println("client INIT server successful!" + responseBytes[0]);
-// 		responseBytes = null;
-// 	}
-
-// 	/*
-// 	 * for closing ThreadExecutor
-// 	 *
-// 	 */
-// 	public void close() {
-// 		// TODO Auto-generated method stub
-// 		try {
-// 			mChannel.close();
-// 			mThreadGroup.shutdown();
-// 		} catch (Exception e) {
-// 			// TODO Auto-generated catch block
-// 			e.printStackTrace();
-// 		}
-// 	}
-
-// 	/*
-// 	 * core operation in ring oram
-// 	 *
-// 	 * @param blockIndex: block unique index
-// 	 *
-// 	 * @param op: request operation, read or write
-// 	 *
-// 	 * @param newdata: when operation is write, newdata is the data that you want to
-// 	 * write
-// 	 */
-// 	public byte[] oblivious_access(int blockIndex, OPERATION op, byte[] newdata) {
-// 		requestID++;
-// 		Block block = null;
-// 		// System.out.println("Process request "+requestID);
-
-// 		byte[] readData = null;// return data
-
-// 		// get leaf id and update a new random leaf id
-// 		int position = position_map[blockIndex];
-// 		int position_new = math.getRandomLeaf() + Configs.LEAF_START;
-// 		position_map[blockIndex] = position_new;
-// 		block = stash.find_by_blockIndex(blockIndex);
-// 		if (block == null) {
-// 			// read block from server, and insert into the stash
-// 			read_path(position, blockIndex);
-// 			// find block from the stash
-// 			block = stash.find_by_blockIndex(blockIndex);
-// 			// System.out.println("read from the server " + blockIndex + " block");
-// 		} else {
-// 			// System.out.println("stash hits! : " + blockIndex);
-// 		}
-
-// 		if (op == OPERATION.ORAM_ACCESS_WRITE) {
-// 			if (block == null) {// not in the stash
-// 				// System.out.println("when write, can't find block in the stash");
-// 				// new block and add it to the stash
-// 				block = new Block(blockIndex, position_new, newdata);
-// 				stash.add(block);
-// 			} else {// find in the stash, update stash block
-// 				block.setData(newdata);
-// 				block.setLeaf_id(position_new);
-// 				/*
-// 				 * if(stash.find_by_address(blockIndex)==block)
-// 				 * System.out.println("find block in stash and update successful!");
-// 				 * else
-// 				 * System.out.println("find block in the stash and update fail!");
-// 				 */
-// 			}
-// 			readData = block.getData();
-// 		}
-// 		if (op == OPERATION.ORAM_ACCESS_READ) {
-// 			if (block != null) {// find block in the stash or servere
-// 				// System.out.println("when read block "+blockIndex+" find block in the
-// 				// stash.");
-// 				readData = block.getData();
-// 			}
-// 		}
-
-// 		evict_count = (evict_count + 1) % Configs.SHUFFLE_RATE;
-// 		// evict count reaches shuffle rate, evict path
-// 		if (evict_count == 0) {
-// 			evict_path(math.gen_reverse_lexicographic(evict_g, Configs.BUCKET_COUNT, Configs.HEIGHT));
-// 			evict_g = (evict_g + 1) % Configs.LEAF_COUNT;
-// 		}
-
-// 		// early re-shuffle current path
-// 		BucketMetadata[] meta_list = get_metadata(position);
-// 		early_reshuffle(position, meta_list);
-
-// 		return readData;
-// 	}
-
-// 	@Override
-// 	public void read_path(int pathID, int blockIndex) {
-// 		// TODO Auto-generated method stub
-// 		// get meta data of the buckets in the path
-// 		BucketMetadata[] meta_list = get_metadata(pathID);
-// 		// read proper block in the path
-// 		read_block(pathID, blockIndex, meta_list);
-
-// 	}
-
-// 	public BucketMetadata[] get_metadata(int pathID) {
-// 		byte[] pos = Ints.toByteArray(pathID);
-// 		byte[] header = MessageUtility.createMessageHeaderBytes(MessageUtility.ORAM_GETMETA, pos.length);
-// 		ByteBuffer requestBuffer = ByteBuffer.wrap(Bytes.concat(header, pos));
-// 		byte[] responseBytes = sendAndGetMessage(requestBuffer, MessageUtility.ORAM_GETMETA);
-
-// 		// full binary tree, so the meta data count is tree height
-// 		BucketMetadata[] meta_list = new BucketMetadata[Configs.HEIGHT];
-// 		int startIndex = 0;
-// 		int index = 0;
-// 		// recover meta data from the responseBytes
-// 		for (int pos_run = pathID; pos_run >= 0; pos_run = (pos_run - 1) >> 1) {
-// 			byte[] meta_bytes = Arrays.copyOfRange(responseBytes, startIndex, startIndex + Configs.METADATA_BYTES_LEN);
-// 			meta_list[index] = seria.metadataFromSerialize(meta_bytes);
-// 			startIndex += Configs.METADATA_BYTES_LEN;
-// 			index++;
-
-// 			if (pos_run == 0)
-// 				break;
-// 		}
-// 		responseBytes = null;
-// 		return meta_list;
-// 	}
-
-// 	public void read_block(int pathID, int blockIndex, BucketMetadata[] meta_list) {
-
-// 		boolean found = false;// record if the block is in the path
-// 		// offset in the bucket data of the block that will be read from the server
-// 		int[] read_offset = new int[Configs.HEIGHT];
-
-// 		for (int i = 0, pos_run = pathID; pos_run >= 0; pos_run = (pos_run - 1) >> 1, i++) {
-// 			if (found) {// if found the block, then read a dummy block
-// 				read_offset[i] = math.get_random_dummy(meta_list[i].getValid_bits(), meta_list[i].get_offset());
-// 			} else {// not found the block
-// 				for (int j = 0; j < Configs.REAL_BLOCK_COUNT; j++) {
-// 					int offset = meta_list[i].get_offset()[j];
-// 					if ((meta_list[i].get_block_index()[j] == blockIndex) &&
-// 							(meta_list[i].getValid_bits()[offset] == 1)) {// block is in this bucket
-// 						read_offset[i] = offset;
-// 						found = true;
-// 					}
-// 					if (found)
-// 						break;
-// 				}
-// 				if (!found) {// block is not in this bucket
-// 					read_offset[i] = math.get_random_dummy(meta_list[i].getValid_bits(), meta_list[i].get_offset());
-// 				}
-// 			}
-// 			if (pos_run == 0)
-// 				break;
-// 		}
-
-// 		// transform offset from int array to byte array
-// 		byte[][] read_offset_2d_bytes = new byte[Configs.HEIGHT][];
-// 		for (int i = 0; i < Configs.HEIGHT; i++) {
-// 			read_offset_2d_bytes[i] = Ints.toByteArray(read_offset[i]);
-// 		}
-// 		byte[] read_offset_bytes = read_offset_2d_bytes[0];
-// 		for (int i = 1; i < Configs.HEIGHT; i++) {
-// 			read_offset_bytes = Bytes.concat(read_offset_bytes, read_offset_2d_bytes[i]);
-// 		}
-// 		// send massage to server
-// 		byte[] pos_bytes = Ints.toByteArray(pathID);
-// 		byte[] requestBytes = Bytes.concat(pos_bytes, read_offset_bytes);
-// 		byte[] header = MessageUtility.createMessageHeaderBytes(MessageUtility.ORAM_READBLOCK, requestBytes.length);
-// 		ByteBuffer requestBuffer = ByteBuffer.wrap(Bytes.concat(header, requestBytes));
-// 		byte[] responseBytes = sendAndGetMessage(requestBuffer, MessageUtility.ORAM_READBLOCK);
-// 		if (found) {// add to stash
-// 			Block blk = new Block(blockIndex, pathID, responseBytes);
-// 			stash.add(blk);
-// 		}
-// 	}
-
-// 	@Override
-// 	public void evict_path(int pathID) {
-// 		// read path from server
-// 		for (int pos_run = pathID; pos_run >= 0; pos_run = (pos_run - 1) >> 1) {
-// 			read_bucket(pos_run);
-// 			if (pos_run == 0)
-// 				break;
-// 		}
-// 		// write path to server
-// 		for (int pos_run = pathID; pos_run >= 0; pos_run = (pos_run - 1) >> 1) {
-// 			write_bucket(pos_run);
-// 			if (pos_run == 0)
-// 				break;
-// 		}
-// 	}
-
-// 	public void read_bucket(int bucket_id) {
-// 		// send request to server
-// 		byte[] bucket_id_bytes = Ints.toByteArray(bucket_id);
-// 		byte[] header = MessageUtility.createMessageHeaderBytes(
-// 				MessageUtility.ORAM_READBUCKET, bucket_id_bytes.length);
-// 		ByteBuffer requestBuffer = ByteBuffer.wrap(Bytes.concat(header, bucket_id_bytes));
-// 		byte[] responseBytes = sendAndGetMessage(requestBuffer, MessageUtility.ORAM_READBUCKET);
-
-// 		// recover bucket from responseBytes
-// 		Bucket bucket = seria.bucketFromSerialize(responseBytes);
-// 		BucketMetadata meta = bucket.getBucket_meta();
-// 		int[] block_index = meta.get_block_index();
-// 		int[] offset = meta.get_offset();
-// 		byte[] valid_bits = meta.getValid_bits();
-// 		for (int i = 0; i < Configs.REAL_BLOCK_COUNT; i++) {
-// 			// real block and not been accessed before, add to the stash
-// 			if ((block_index[i] >= 0) && (valid_bits[offset[i]] == (byte) 1)) {
-// 				byte[] block_data = bucket.getBlock(offset[i]);
-// 				stash.add(new Block(block_index[i], position_map[block_index[i]], block_data));
-// 			}
-// 		}
-// 	}
-
-// 	public void write_bucket(int bucket_id) {
-// 		BucketMetadata meta = new BucketMetadata();
-// 		Block[] block_list = new Block[Configs.REAL_BLOCK_COUNT];
-
-// 		// get the proper block that can place in the bucket to the block_list,
-// 		// count record the real block count
-// 		int count = stash.remove_by_bucket(bucket_id, Configs.REAL_BLOCK_COUNT, block_list);
-
-// 		// shuffle the block data offset in bucket data
-// 		meta.set_offset(math.get_random_permutation(Configs.Z));
-// 		int[] offset = meta.get_offset();
-// 		byte[] bucket_data = new byte[Configs.Z * Configs.BLOCK_DATA_LEN];
-// 		for (int i = 0; i < count; i++) {
-// 			int offset_i = offset[i] * Configs.BLOCK_DATA_LEN;
-// 			byte[] block_data = block_list[i].getData();
-// 			for (int j = 0; j < Configs.BLOCK_DATA_LEN; j++) {
-// 				bucket_data[offset_i + j] = block_data[j];
-// 			}
-// 			meta.set_blockIndex_bit(i, block_list[i].getBlockIndex());
-// 		}
-// 		// full fill bucket
-// 		for (int i = count; i < Configs.Z; i++) {
-// 			int offset_i = offset[i] * Configs.BLOCK_DATA_LEN;
-// 			for (int j = 0; j < Configs.BLOCK_DATA_LEN; j++) {
-// 				bucket_data[offset_i + j] = 0;
-// 			}
-// 			if (i < Configs.REAL_BLOCK_COUNT) {// dummy block to fill real block space
-// 				meta.set_blockIndex_bit(i, -1);
-// 			}
-// 		}
-// 		Bucket bucket = new Bucket(bucket_id, bucket_data, meta);
-// 		byte[] bucket_bytes = seria.bucketSerialize(bucket);
-// 		byte[] header = MessageUtility.createMessageHeaderBytes(
-// 				MessageUtility.ORAM_WRITEBUCKET, bucket_bytes.length);
-// 		ByteBuffer requestBuffer = ByteBuffer.wrap(Bytes.concat(header, bucket_bytes));
-// 		// byte[] responseBytes =
-// 		// sendAndGetMessage(requestBuffer,MessageUtility.ORAM_WRITEBUCKET);
-// 		// System.out.println("In shuffer, client WRITEBUCKET
-// 		// successful!"+responseBytes[0]);
-// 		sendAndGetMessage(requestBuffer, MessageUtility.ORAM_WRITEBUCKET);
-// 		block_list = null;
-// 		bucket_data = null;
-// 		offset = null;
-// 		bucket = null;
-// 		bucket_bytes = null;
-// 		requestBuffer = null;
-// 		// responseBytes = null;
-// 	}
-
-// 	@Override
-// 	public void early_reshuffle(int pathID, BucketMetadata[] meta_list) {
-// 		// shuffle bucket in the path
-// 		for (int pos_run = pathID, i = 0; pos_run >= 0; pos_run = (pos_run - 1) >> 1, i++) {
-// 			if (meta_list[i].getRead_counter() >= (Configs.DUMMY_BLOCK_COUNT - 2)) {
-// 				System.out.println("early reshuffle in pos " + pos_run);
-// 				read_bucket(pos_run);
-// 				write_bucket(pos_run);
-// 			}
-// 			if (pos_run == 0)
-// 				break;
-// 		}
-// 	}
-
-// 	@SuppressWarnings("rawtypes")
-// 	public byte[] sendAndGetMessage(ByteBuffer requestBuffer, int messageType) {
-// 		byte[] responseBytes = null;
-// 		// send request to server
-// 		try {
-// 			while (requestBuffer.remaining() > 0) {
-// 				Future requestBufferRead = mChannel.write(requestBuffer);
-// 				try {
-// 					requestBufferRead.get();
-// 				} catch (InterruptedException | ExecutionException e) {
-// 					// TODO Auto-generated catch block
-// 					e.printStackTrace();
-// 				}
-// 			}
-
-// 			// get response from server
-// 			ByteBuffer typeAndSize = ByteBuffer.allocate(4 + 4);
-// 			Future typeAndSizeRead = mChannel.read(typeAndSize);
-// 			try {
-// 				typeAndSizeRead.get();
-// 			} catch (InterruptedException | ExecutionException e) {
-// 				// TODO Auto-generated catch block
-// 				e.printStackTrace();
-// 			}
-// 			typeAndSize.flip();
-// 			int[] typeAndSizeInt = MessageUtility.parseTypeAndLength(typeAndSize);
-// 			int type = typeAndSizeInt[0];// message type
-// 			int size = typeAndSizeInt[1];// data size
-// 			typeAndSize = null;
-
-// 			ByteBuffer responseBuffer = ByteBuffer.allocate(size);
-// 			while (responseBuffer.remaining() > 0) {
-// 				Future responseBufferRead = mChannel.read(responseBuffer);
-// 				responseBufferRead.get();
-// 			}
-// 			responseBuffer.flip();
-// 			// check if it is current request corresponding response
-// 			if (type == messageType) {
-// 				responseBytes = new byte[size];
-// 				responseBuffer.get(responseBytes);// read data into byte array
-// 			} else {
-// 				System.out.println("client get wrong when resieve response from server!");
-// 			}
-// 			responseBuffer = null;
-// 		} catch (Exception e) {
-// 			try {
-// 				mChannel.close();
-// 			} catch (IOException e1) {
-// 			}
-// 		}
-// 		return responseBytes;
-// 	}
-
-// 	public static void main(String[] args) {
-// 		int iterarion = 100;
-// 		int blockid = 0;
-// 		Random rand = new Random();
-// 		// TODO Auto-generated method stub
-// 		Client client = new Client();
-// 		client.initServer();
-// 		for (int i = 0; i < 10; i++) {
-// 			byte[] data = new byte[Configs.BLOCK_DATA_LEN];
-// 			Arrays.fill(data, (byte) i);
-// 			client.oblivious_access(i, OPERATION.ORAM_ACCESS_WRITE, data);
-// 		}
-// 		byte[] newdata = new byte[Configs.BLOCK_DATA_LEN];
-// 		Arrays.fill(newdata, (byte) 12);
-// 		client.oblivious_access(3, OPERATION.ORAM_ACCESS_WRITE, newdata);
-// 		for (int i = 0; i < iterarion; i++) {
-// 			byte[] data = new byte[Configs.BLOCK_DATA_LEN];
-// 			Arrays.fill(data, (byte) 1);
-// 			blockid = rand.nextInt(10);
-// 			data = client.oblivious_access(blockid, OPERATION.ORAM_ACCESS_READ, data);
-// 			if (data != null) {
-// 				System.out.println("block " + blockid + " data:");
-// 				for (int j = 0; j < Configs.BLOCK_DATA_LEN; j++) {
-// 					System.out.print(data[j] + " ");
-// 				}
-// 				System.out.println();
-// 			} else {
-// 				System.out.println("can't find block " + blockid + " in server storage");
-// 			}
-// 		}
-// 		client.close(); // close the ThreadExecutor.
-// 	}
-
-
-// }
 package com.client;
 
 import java.io.BufferedInputStream;
@@ -458,8 +31,9 @@ import com.example.LSH;
  * ORAMクライアント本体。
  *
  * 実験では、通常のRing ORAM baselineと、READ後のleaf再割り当てにLSHを使う
- * LSH Ring ORAMをこのクラスで切り替える。クライアントはposition mapとstashを保持し、
- * サーバにはbucket単位またはpath上の1ブロック単位でアクセスする。
+ * LSH Ring ORAMを切り替える。LSHモードではhash-onlyクラスタリング、類似ブロックの
+ * 最大1件prefetch、単体遅延evictを行い、baselineはランダムleafと定期path evictを使う。
+ * cache無効時もstashはORAM内部状態として維持するが、READ前のhit判定には使用しない。
  */
 public class Client implements ClientInterface {
 
@@ -477,7 +51,7 @@ public class Client implements ClientInterface {
     public ByteSerialize seria;
     public MathUtility math;
 
-    // LSH関連の状態。baselineではlshをnullにしてランダムleaf再割り当てを使う。
+    // LSH関連の状態。baselineではlshをnullにし、READ後のleafをランダムに再割り当てする。
     private LSH lsh;
     private final int vectorDim;     // 348
     private final int leafBits;      // log2(LEAF_COUNT)
@@ -487,9 +61,9 @@ public class Client implements ClientInterface {
     private int stashHitCount;
     private int serverReadCount;
     private boolean lastAccessStashHit;
-    private String[] lshLeafMedoids;
-    private int[] lshLeafMedoidLeafIds;
-    private final String[] blockLshHashes;
+    private String[] lshLeafMedoids;       // 自動選択された各クラスタの代表hash
+    private int[] lshLeafMedoidLeafIds;    // クラスタ番号から論理leaf IDへの対応
+    private final String[] blockLshHashes; // .binから起動時に計算し、READ/prefetchで再利用するhash
     private long prefetchReadNanos;
     private long leafAssignmentNanos;
     private long delayedEvictNanos;
@@ -672,7 +246,10 @@ public class Client implements ClientInterface {
     }
 
     private int chooseLeafFromHash(String hash) {
+        // 構築済みクラスタがあれば、最もハミング距離が小さいmedoidのleafを選ぶ。
+        // 同距離の場合は、走査順が先のクラスタ（小さいleaf ID）を採用する。
         if (lshLeafMedoids == null || lshLeafMedoidLeafIds == null || lshLeafMedoids.length == 0) {
+            // 有効hash不足でクラスタを作れない場合だけ、全bitの多数決変換へfallbackする。
             return hashToLeafByBandMajority(hash, leafBits, Configs.LEAF_COUNT) + Configs.LEAF_START;
         }
 
@@ -688,79 +265,11 @@ public class Client implements ClientInterface {
         return lshLeafMedoidLeafIds[bestCluster];
     }
 
-    private int chooseLeafForData(byte[] data) {
-        return chooseLeafFromData(data);
-    }
-
     private int chooseLeafFromHashOrRandom(String hash) {
         if (hash == null) {
             return math.getRandomLeaf() + Configs.LEAF_START;
         }
         return chooseLeafFromHash(hash);
-    }
-
-    private void buildLshLeafClusters(String dataDir, int[][] accessGroups) {
-        if (lsh == null) {
-            return;
-        }
-
-        // 実験で与えたアクセス群ごとに代表ハッシュを1つ選び、leafへ対応付ける。
-        int clusterCount = Math.min(Configs.LEAF_COUNT, accessGroups.length);
-        String[] medoids = new String[clusterCount];
-
-        for (int groupId = 0; groupId < clusterCount; groupId++) {
-            int[] group = accessGroups[groupId];
-            String[] hashes = new String[group.length];
-            int hashCount = 0;
-            for (int blockId : group) {
-                String path = dataDir + "/" + blockId + ".bin";
-                try {
-                    byte[] data = loadBinAsBlockData(path);
-                    String hash = computeHashFromData(data);
-                    if (hash != null) {
-                        hashes[hashCount] = hash;
-                        hashCount++;
-                    }
-                } catch (Exception e) {
-                    System.out.println("[LSH-CLUSTER] skip block=" + blockId + " path=" + path
-                            + " reason=" + e.getMessage());
-                }
-            }
-            if (hashCount == 0) {
-                continue;
-            }
-
-            // 群内の総ハミング距離が最小のハッシュをmedoidとして採用する。
-            String bestMedoid = hashes[0];
-            int bestTotalDistance = Integer.MAX_VALUE;
-            for (int candidate = 0; candidate < hashCount; candidate++) {
-                int totalDistance = 0;
-                for (int other = 0; other < hashCount; other++) {
-                    totalDistance += hammingDistance(hashes[candidate], hashes[other]);
-                }
-                if (totalDistance < bestTotalDistance) {
-                    bestTotalDistance = totalDistance;
-                    bestMedoid = hashes[candidate];
-                }
-            }
-            medoids[groupId] = bestMedoid;
-        }
-
-        lshLeafMedoids = medoids;
-        lshLeafMedoidLeafIds = new int[clusterCount];
-        for (int c = 0; c < clusterCount; c++) {
-            lshLeafMedoidLeafIds[c] = Configs.LEAF_START + c;
-        }
-
-        System.out.println("[LSH-CLUSTER-START] clusters=" + clusterCount
-                + " source=accessGroupMedoids assignment=hashNearestMedoid");
-        for (int groupId = 0; groupId < clusterCount; groupId++) {
-            System.out.println("[LSH-CLUSTER] cluster=" + groupId
-                    + " leaf=" + lshLeafMedoidLeafIds[groupId]
-                    + " medoid=" + medoids[groupId]
-                    + " blocks=" + Arrays.toString(accessGroups[groupId]));
-        }
-        System.out.println("[LSH-CLUSTER-END]");
     }
 
     private static final class HashClusterResult {
@@ -777,6 +286,7 @@ public class Client implements ClientInterface {
         int hashCount = hashes.length;
         String[] medoids = new String[clusterCount];
 
+        // 全hashへの総ハミング距離が最小の実在hashを最初のmedoidにする。
         int firstMedoid = 0;
         int firstTotalDistance = Integer.MAX_VALUE;
         for (int candidate = 0; candidate < hashCount; candidate++) {
@@ -791,6 +301,7 @@ public class Client implements ClientInterface {
         }
         medoids[0] = hashes[firstMedoid];
 
+        // 既存medoidから最も離れたhashを順に追加し、初期代表点の集中を避ける。
         for (int c = 1; c < clusterCount; c++) {
             int farthest = 0;
             int farthestDistance = -1;
@@ -810,6 +321,7 @@ public class Client implements ClientInterface {
 
         int[] assignment = new int[hashCount];
         Arrays.fill(assignment, -1);
+        // 最近傍medoidへの割り当てとクラスタ内medoidの更新を、収束まで反復する。
         for (int iter = 0; iter < 20; iter++) {
             boolean changed = false;
             for (int i = 0; i < hashCount; i++) {
@@ -896,7 +408,7 @@ public class Client implements ClientInterface {
             return;
         }
 
-        // カテゴリ情報を使わず、全ブロックのLSH hashだけを読み込む。
+        // カテゴリ名やアクセス群を参照せず、全ブロックのLSH hashだけを読み込む。
         String[] hashes = new String[nBlocks];
         int[] blockIds = new int[nBlocks];
         int hashCount = 0;
@@ -926,6 +438,7 @@ public class Client implements ClientInterface {
 
         hashes = Arrays.copyOf(hashes, hashCount);
         blockIds = Arrays.copyOf(blockIds, hashCount);
+        // 候補k=2..利用可能leaf数を比較し、シルエット係数が最大のkを採用する。
         int maxClusters = Math.min(Configs.LEAF_COUNT, hashCount - 1);
         HashClusterResult selected = null;
         double selectedScore = Double.NEGATIVE_INFINITY;
@@ -947,6 +460,8 @@ public class Client implements ClientInterface {
         int clusterCount = selected.medoids.length;
         lshLeafMedoids = selected.medoids;
         lshLeafMedoidLeafIds = new int[clusterCount];
+        // 選ばれたクラスタだけをLEAF_STARTから連続するleafへ対応付ける。
+        // 現在のデータでk=3なら、READ後の候補はleaf 7, 8, 9となる。
         for (int c = 0; c < clusterCount; c++) {
             lshLeafMedoidLeafIds[c] = Configs.LEAF_START + c;
         }
@@ -989,33 +504,6 @@ public class Client implements ClientInterface {
         return lsh.computeHash(vec);
     }
 
-    private void printBinHashes(String dataDir, int nBlocks) {
-        if (lsh == null) {
-            System.out.println("[LSH-HASH] skipped because LSH is disabled.");
-            return;
-        }
-
-        // 実験前に、各.binがどのhash/leafへ分類されるかを可視化する。
-        System.out.println("[LSH-HASH-START] dataDir=" + dataDir + " nBlocks=" + nBlocks);
-        for (int i = 0; i < nBlocks; i++) {
-            String path = dataDir + "/" + i + ".bin";
-            try {
-                byte[] data = loadBinAsBlockData(path);
-                String hash = computeHashFromData(data);
-                int leaf = chooseLeafFromHashOrRandom(hash);
-                System.out.println("[LSH-HASH] block=" + i
-                        + " path=" + path
-                        + " hash=" + hash
-                        + " leaf=" + leaf);
-            } catch (Exception e) {
-                System.out.println("[LSH-HASH] block=" + i
-                        + " path=" + path
-                        + " failed=" + e.getMessage());
-            }
-        }
-        System.out.println("[LSH-HASH-END]");
-    }
-
     public void initServer() {
         ByteBuffer header = MessageUtility.createMessageHeaderBuffer(MessageUtility.ORAM_INIT, 0);
         byte[] responseBytes = sendAndGetMessage(header, MessageUtility.ORAM_INIT);
@@ -1050,9 +538,10 @@ public class Client implements ClientInterface {
     /**
      * ORAMアクセスの中心処理。
      *
-     * READではstashを先に確認し、hitならサーバへ行かずに返す。
-     * miss時はbaselineが従来の目的ブロック+dummy読み、LSHが目的ブロックに加えて
-     * hashが最も近い実ブロックを最大1個prefetchする。READ後のnewLeafは再割り当てする。
+     * READではcache有効時だけstashを先に確認し、hitならサーバへ行かずに返す。
+     * miss時はbaselineが目的ブロックと各bucketのdummyを読み、LSHは同一path上から
+     * 目的ブロックとhashが最も近い有効実ブロックを最大1個返す。READ後の論理leafは、
+     * baselineではランダム、LSHでは最近傍medoidのleafへ再割り当てする。
      */
     public byte[] oblivious_access(int blockIndex, OPERATION op, byte[] newdata) {
         requestID++;
@@ -1186,15 +675,9 @@ public class Client implements ClientInterface {
         read_block(pathID, blockIndex, meta_list);
     }
 
-    public void read_full_path_to_stash(int pathID) {
-        // LSHモード専用のプリフェッチ: path上の全bucketを読み、実ブロックをstashへ入れる。
-        for (int pos_run = pathID; pos_run >= 0; pos_run = (pos_run - 1) >> 1) {
-            read_bucket(pos_run);
-            if (pos_run == 0) break;
-        }
-    }
-
     public BucketMetadata[] read_path_prefetch_real(int pathID, int targetBlockIndex) {
+        // 現行LSH miss処理。metadataからtargetと、同一path上でhashが最も近い
+        // 未取得実ブロックを最大1個選ぶ。サーバ応答はtarget/prefetchの2枠固定。
         BucketMetadata[] metaList = get_metadata(pathID);
         int[] readOffsets = new int[Configs.HEIGHT];
         int targetLevel = -1;
@@ -1415,6 +898,7 @@ public class Client implements ClientInterface {
         }
 
         // stashに余裕がある間は期限切れブロックも保持し、再アクセスによるhitを優先する。
+        // SOFT_LIMIT超過時のみ、期限切れブロックを1アクセス最大1件単体evictする。
         if (stash.size() > Configs.SOFT_STASH_LIMIT) {
             Set<Integer> attempted = new HashSet<Integer>();
             int singleEvictCount = 0;
@@ -1467,6 +951,8 @@ public class Client implements ClientInterface {
     }
 
     private boolean single_evict_block(Block target) {
+        // targetの論理leafからrootへ探索し、最初に格納可能なbucketへ1ブロックだけ戻す。
+        // bucket全体はread-modify-writeし、既存の有効ブロックを保持する。
         if (target == null) {
             return false;
         }
@@ -1566,7 +1052,8 @@ public class Client implements ClientInterface {
 
     private void refresh_exhausted_buckets(
             int pathID, BucketMetadata[] meta_list, boolean metadataCapturedBeforeRead) {
-        // LSHモード用のdummy回復処理。stashからのevictはせず、サーバ上の有効ブロックだけを保持する。
+        // LSHモード用のdummy回復処理。read_counterが閾値に達したbucketだけ再構成する。
+        // stashからevictせず、サーバ上の有効実ブロックを同じbucketに保持する。
         for (int pos_run = pathID, i = 0; pos_run >= 0; pos_run = (pos_run - 1) >> 1, i++) {
             int effectiveReadCounter = meta_list[i].getRead_counter()
                     + (metadataCapturedBeforeRead ? 1 : 0);
@@ -1733,26 +1220,6 @@ public class Client implements ClientInterface {
         return out;
     }
 
-    private static String headHex(byte[] data, int n) {
-        // デバッグ用に先頭バイト列を16進文字列へ変換する。
-        StringBuilder sb = new StringBuilder();
-        int m = Math.min(n, data.length);
-        for (int i = 0; i < m; i++) {
-            sb.append(String.format("%02x", data[i]));
-            if (i + 1 < m) sb.append(" ");
-        }
-        return sb.toString();
-    }
-
-    private static float[] firstFloatsLittleEndian(byte[] data, int k) {
-        // .binの内容確認用に、先頭のfloat値だけを復元する。
-        int need = Math.min(k, data.length / 4);
-        float[] f = new float[need];
-        ByteBuffer bb = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);
-        for (int i = 0; i < need; i++) f[i] = bb.getFloat();
-        return f;
-    }
-
     private static double nanosToMillis(long nanos) {
         return nanos / 1_000_000.0;
     }
@@ -1771,11 +1238,13 @@ public class Client implements ClientInterface {
         return nanosToMillis(sortedNanos[index]);
     }
 
-	 /**
-	  * 実験 main:
-	 * 1) data/0.bin～data/23.bin を ORAMへWRITE
-	  * 2) ランダムにREADし、LSHでnewLeaf更新ログを見る
-	  */
+    /**
+     * 実験main:
+     * 1) data/0.bin～data/23.binをランダムleafでORAMへWRITEする。
+     * 2) 3アクセス群を50%の確率で遷移しながら100回READする。
+     * 3) LSH有無とcache有無の4モードでhit率、READレイテンシ、通信回数を集計する。
+     * LSHクラスタはアクセス群を使わず、WRITE前に全.binのhashだけから自動構築する。
+     */
     public static void main(String[] args) {
         boolean useLsh = true;
         boolean useCache = true;
@@ -1810,7 +1279,8 @@ public class Client implements ClientInterface {
                 default:
                     System.out.println("[ERROR] unknown mode: " + args[0]);
                     System.out.println("Usage: ./run_client.sh "
-                            + "{baseline-cache|baseline-no-cache|lsh-cache|lsh-no-cache} [accessSeed]");
+                            + "{baseline-cache|baseline-no-cache|lsh-cache|lsh-no-cache} "
+                            + "[accessSeed] [transitionProbability]");
                     return;
             }
         }
@@ -1824,7 +1294,8 @@ public class Client implements ClientInterface {
             } catch (NumberFormatException e) {
                 System.out.println("[ERROR] accessSeed must be a signed 64-bit integer: " + args[1]);
                 System.out.println("Usage: ./run_client.sh "
-                        + "{baseline-cache|baseline-no-cache|lsh-cache|lsh-no-cache} [accessSeed]");
+                        + "{baseline-cache|baseline-no-cache|lsh-cache|lsh-no-cache} "
+                        + "[accessSeed] [transitionProbability]");
                 return;
             }
         } else {
@@ -1835,7 +1306,21 @@ public class Client implements ClientInterface {
         String dataDir = "data"; // 例: data/0.bin
         int readIterations = 100;
         int currentGroup = 0;
-        double transitionProbability = 0.20;
+        double transitionProbability = 0.50;
+        if (args.length > 2) {
+            try {
+                transitionProbability = Double.parseDouble(args[2]);
+            } catch (NumberFormatException e) {
+                System.out.println("[ERROR] transitionProbability must be a number from 0.0 to 1.0: "
+                        + args[2]);
+                return;
+            }
+            if (!Double.isFinite(transitionProbability)
+                    || transitionProbability < 0.0 || transitionProbability > 1.0) {
+                System.out.println("[ERROR] transitionProbability must be from 0.0 to 1.0: " + args[2]);
+                return;
+            }
+        }
         int[][] accessGroups = {
                 {0, 1, 2, 3, 4, 5, 6, 7},
                 {8, 9, 10, 11, 12, 13, 14, 15},

@@ -5,17 +5,13 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
-/*
- * stash in the client
- * @param stash_hash: hash the block to the map
- * @param stash_list: relate block to bucket
- * @param counter: block count that can place into bucket
- */
+
 /**
  * クライアント側stash。
  *
  * stash_hashはblockIndexから即座にブロックを探すために使い、
  * stash_list/counterは「どのbucketに書き戻せるブロックが何個あるか」を管理する。
+ * cache無効モードでもORAM内部状態として使うが、READ hitによる通信省略は行わない。
  */
 public class Stash {
 	private Map<Integer,Block> stash_hash;

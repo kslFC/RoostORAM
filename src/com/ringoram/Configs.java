@@ -6,32 +6,28 @@ package com.ringoram;
  * 木サイズ、bucket容量、ブロック長、サーバ保存先などをここで一元管理する。
  */
 public class Configs {
-	// thread fixed number
+	// クライアント・サーバの非同期I/O用固定スレッド数。
 	public static int THREAD_FIXED = 4;
 
-	// server host name and port
+	// 接続先サーバ。別ホストで実験する場合はSERVER_HOSTNAMEを変更する。
 	public static String SERVER_HOSTNAME = "localhost";
 	public static int SERVER_PORT = 12339;
 	
 	// .binの348次元floatを格納するため、348 * 4 = 1392 bytesにしている。
 	public static int BLOCK_DATA_LEN = 1392;
-	//the max real block count in the bucket
+	// 1bucketが保持できる実ブロック枠とdummy枠。総スロット数Zは10。
 	public static int REAL_BLOCK_COUNT = 4;
-	//the min dummy block count in the bucket
 	public static int DUMMY_BLOCK_COUNT = 6;
-	//total bucket count in the tree, must be full binary tree.
-	//15 buckets means height=4 and leaf count=8.
+	// 完全二分木を前提とする。15 bucketなら高さ4、leaf数8、leaf IDは7..14。
 	public static int BUCKET_COUNT = 15;
 	
-	//total block count in bucket
+	// 1bucketの総スロット数。
 	public static int Z = REAL_BLOCK_COUNT + DUMMY_BLOCK_COUNT;
-	//logical data block count used by the experiment
+	// 実験で使用する論理データブロック数（3カテゴリ各8件）。
 	public static int BLOCK_COUNT = 24;
-	//tree height
+	// 木構造から導出される高さ、leaf数、leaf開始ID。
 	public static int HEIGHT = (int) (Math.log(BUCKET_COUNT)/Math.log(2) + 1);
-	//total leaf count in the tree
 	public static int LEAF_COUNT = (BUCKET_COUNT+1)/2;
-	//leaf start index in tree node(root is 0)
 	public static int LEAF_START = BUCKET_COUNT - LEAF_COUNT;
 	
 	//read_counter, meta_buf, valid_bits
@@ -40,7 +36,8 @@ public class Configs {
 	// 何回アクセスしたら定期evictを行うか。4なら4アクセスごとにevictする。
 	public static int SHUFFLE_RATE = 4;
 
-	// LSHモードの遅延evict用設定。baselineは従来のSHUFFLE_RATE evictを使う。
+	// LSHモードの遅延evict設定。count初期値5、soft超過で単体evict、hard超過でpath fallback。
+	// baselineはこれらを使わず、従来のSHUFFLE_RATEごとのpath evictを行う。
 	public static int DEFAULT_DELAYED_EVICT_COUNT = 5;
 	public static int SOFT_STASH_LIMIT = 12;
 	public static int HARD_STASH_LIMIT = 18;
