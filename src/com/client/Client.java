@@ -1241,7 +1241,7 @@ public class Client implements ClientInterface {
     /**
      * 実験main:
      * 1) data/0.bin～data/23.binをランダムleafでORAMへWRITEする。
-     * 2) 3アクセス群を50%の確率で遷移しながら100回READする。
+     * 2) 3アクセス群を100%の確率で遷移しながら100回READする。
      * 3) LSH有無とcache有無の4モードでhit率、READレイテンシ、通信回数を集計する。
      * LSHクラスタはアクセス群を使わず、WRITE前に全.binのhashだけから自動構築する。
      */
@@ -1306,7 +1306,7 @@ public class Client implements ClientInterface {
         String dataDir = "data"; // 例: data/0.bin
         int readIterations = 100;
         int currentGroup = 0;
-        double transitionProbability = 0.50;
+        double transitionProbability = 1.00;
         if (args.length > 2) {
             try {
                 transitionProbability = Double.parseDouble(args[2]);

@@ -1,7 +1,7 @@
 #!/bin/sh
 # 実験用クライアントを起動するスクリプト。
 # モードは baseline-cache / baseline-no-cache / lsh-cache / lsh-no-cache から選ぶ。
-# 第2引数はアクセスseed、第3引数は群遷移確率（省略時0.5）。
+# 第2引数はアクセスseed、第3引数は群遷移確率（省略時1.0）。
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 PROJECT_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 cd "$PROJECT_ROOT" || exit 1
