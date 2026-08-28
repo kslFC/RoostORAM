@@ -14,6 +14,14 @@ public class MathUtility {
 	public MathUtility(){
 		this.rnd_generator = new Random();
 	}
+
+	public MathUtility(long seed){
+		this.rnd_generator = new Random(seed);
+	}
+
+	public void setSeed(long seed) {
+		this.rnd_generator.setSeed(seed);
+	}
 	
 	public int getRandomLeaf(){
 		// 0..LEAF_COUNT-1のローカルleaf番号を返す。呼び出し側でLEAF_STARTを足す。

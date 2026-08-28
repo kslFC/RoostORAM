@@ -59,6 +59,8 @@ public class Client implements ClientInterface {
     private final int leafBits;      // log2(LEAF_COUNT)
     private final boolean useLshLeafAssignment;
     private final boolean useCache;
+    private final long oramSeed;
+    private final long serverOramSeed;
     private int readCount;
     private int stashHitCount;
     private int serverReadCount;
@@ -84,18 +86,25 @@ public class Client implements ClientInterface {
 
     @SuppressWarnings("rawtypes")
     public Client() {
-        this(true, true);
+        this(true, true, new SecureRandom().nextLong());
     }
 
     @SuppressWarnings("rawtypes")
     public Client(boolean useLshLeafAssignment) {
-        this(useLshLeafAssignment, true);
+        this(useLshLeafAssignment, true, new SecureRandom().nextLong());
     }
 
     @SuppressWarnings("rawtypes")
     public Client(boolean useLshLeafAssignment, boolean useCache) {
+        this(useLshLeafAssignment, useCache, new SecureRandom().nextLong());
+    }
+
+    @SuppressWarnings("rawtypes")
+    public Client(boolean useLshLeafAssignment, boolean useCache, long oramSeed) {
         this.useLshLeafAssignment = useLshLeafAssignment;
         this.useCache = useCache;
+        this.oramSeed = oramSeed;
+        this.serverOramSeed = mixSeed(oramSeed ^ 0x3C6EF372FE94F82AL);
         this.evict_count = 0;
         this.evict_g = 0;
         this.position_map = new int[Configs.BLOCK_COUNT];
@@ -107,9 +116,9 @@ public class Client implements ClientInterface {
         this.lshLeafMedoidLeafIds = null;
         this.blockLshHashes = new String[Configs.BLOCK_COUNT];
 
-        this.stash = new Stash();
+        this.stash = new Stash(mixSeed(oramSeed ^ 0xBB67AE8584CAA73BL));
         this.seria = new ByteSerialize();
-        this.math = new MathUtility();
+        this.math = new MathUtility(mixSeed(oramSeed ^ 0x6A09E667F3BCC909L));
 
         // 1392 bytes = 348 floats
         this.vectorDim = Configs.BLOCK_DATA_LEN / 4;
@@ -225,6 +234,17 @@ public class Client implements ClientInterface {
             bits++;
         }
         return Math.max(bits, 1);
+    }
+
+    private static long mixSeed(long value) {
+        // SplitMix64のfinalizerで、access seedから用途別の独立した乱数seedを作る。
+        value = (value ^ (value >>> 30)) * 0xBF58476D1CE4E5B9L;
+        value = (value ^ (value >>> 27)) * 0x94D049BB133111EBL;
+        return value ^ (value >>> 31);
+    }
+
+    private static long deriveOramSeed(long accessSeed) {
+        return mixSeed(accessSeed ^ 0x9E3779B97F4A7C15L);
     }
 
     private static int hashToLeafByBandMajority(String hash, int leafBits, int leafCount) {
@@ -525,8 +545,11 @@ public class Client implements ClientInterface {
     }
 
     public void initServer() {
-        ByteBuffer header = MessageUtility.createMessageHeaderBuffer(MessageUtility.ORAM_INIT, 0);
-        byte[] responseBytes = sendAndGetMessage(header, MessageUtility.ORAM_INIT);
+        byte[] seedBytes = ByteBuffer.allocate(Long.BYTES).putLong(serverOramSeed).array();
+        byte[] header = MessageUtility.createMessageHeaderBytes(
+                MessageUtility.ORAM_INIT, seedBytes.length);
+        ByteBuffer request = ByteBuffer.wrap(Bytes.concat(header, seedBytes));
+        byte[] responseBytes = sendAndGetMessage(request, MessageUtility.ORAM_INIT);
         System.out.println("client INIT server successful!" + responseBytes[0]);
     }
 
@@ -1379,7 +1402,8 @@ public class Client implements ClientInterface {
         System.setOut(silentOut);
 
         Random rand = new Random(accessSeed);
-        Client client = new Client(useLsh, useCache);
+        long oramSeed = deriveOramSeed(accessSeed);
+        Client client = new Client(useLsh, useCache, oramSeed);
         client.initServer();
         if (useLsh) {
             client.buildLshLeafClustersAuto(dataDir, nBlocks);
@@ -1389,7 +1413,8 @@ public class Client implements ClientInterface {
                 + " cache=" + useCache
                 + " readIterations=" + readIterations
                 + " transitionProbability=" + transitionProbability
-                + " accessSeed=" + accessSeed);
+                + " accessSeed=" + accessSeed
+                + " oramSeed=" + oramSeed);
 
         // 事前生成 .bin をORAMへWRITEする。WRITE時のleafはランダムに決める。
         for (int i = 0; i < nBlocks; i++) {
@@ -1464,7 +1489,8 @@ public class Client implements ClientInterface {
         resultOut.println("[SUMMARY] mode=" + experimentMode
                 + " lsh=" + useLsh
                 + " cache=" + useCache
-                + " accessSeed=" + accessSeed);
+                + " accessSeed=" + accessSeed
+                + " oramSeed=" + oramSeed);
         resultOut.println("[SUMMARY] totalReads=" + client.getReadCount()
                 + " stashHits=" + client.getStashHitCount()
                 + " serverReads=" + client.getServerReadCount()

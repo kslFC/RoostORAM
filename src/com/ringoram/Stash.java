@@ -17,8 +17,14 @@ public class Stash {
 	private Map<Integer,Block> stash_hash;
 	private List<List<Block>> stash_list;
 	private int[] counter;
+	private final Random random;
 
 	public Stash(){
+		this(new Random().nextLong());
+	}
+
+	public Stash(long seed){
+		this.random = new Random(seed);
 		this.counter = new int[Configs.BUCKET_COUNT];
 		this.stash_hash = new HashMap<Integer,Block>();
 		this.stash_list = new ArrayList<List<Block>>();
@@ -171,8 +177,7 @@ public class Stash {
 		return min;
 	}
 	public int get_random(int range) {//return randombytes_uniform(range);
-		Random ra =new Random();
-		return ra.nextInt(range);
+		return random.nextInt(range);
 	 }
 
 	public Map<Integer, Block> getStash_hash() {

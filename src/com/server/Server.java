@@ -109,7 +109,7 @@ public class Server {
                 // typeごとにORAM操作を分岐し、payloadのみをhandlerへ渡す。
 
                 if (type == MessageUtility.ORAM_INIT) {
-                    serializedResponse = handleInit();
+                    serializedResponse = handleInit(message);
                     responseHeader = MessageUtility.createMessageHeaderBytes(
                             MessageUtility.ORAM_INIT, serializedResponse.length);
 
@@ -181,10 +181,14 @@ public class Server {
         }
     }
 
-    private byte[] handleInit() {
+    private byte[] handleInit(ByteBuffer message) {
         // 各実験を独立させるため、ORAM_INITのたびに全bucketを空状態へ戻す。
         initLock.lock();
         try {
+            // クライアントからseedが渡された場合は、初期bucketのoffset順列も再現する。
+            if (message != null && message.remaining() >= Long.BYTES) {
+                math.setSeed(message.getLong());
+            }
             initServer();
         } finally {
             initLock.unlock();
