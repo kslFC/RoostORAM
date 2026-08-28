@@ -1,7 +1,9 @@
 package com.server;
 
+import java.io.EOFException;
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.net.StandardSocketOptions;
 import java.nio.ByteBuffer;
 import java.nio.channels.AsynchronousChannelGroup;
 import java.nio.channels.AsynchronousServerSocketChannel;
@@ -9,7 +11,6 @@ import java.nio.channels.AsynchronousSocketChannel;
 import java.nio.channels.CompletionHandler;
 import java.util.Arrays;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -79,12 +80,14 @@ public class Server {
     @SuppressWarnings("rawtypes")
     public void serveClient(AsynchronousSocketChannel mChannel) {
         try {
+            // クライアントと同じTCP条件に揃え、小さい応答の送信待ちを抑える。
+            mChannel.setOption(StandardSocketOptions.TCP_NODELAY, true);
+            mChannel.setOption(StandardSocketOptions.SO_KEEPALIVE, true);
             while (true) {
 
                 // メッセージは先頭8byteに type と payload size を持つ。
                 ByteBuffer messageTypeAndSize = ByteBuffer.allocate(8);
-                Future headerRead = mChannel.read(messageTypeAndSize);
-                headerRead.get();
+                readFully(mChannel, messageTypeAndSize);
                 messageTypeAndSize.flip();
 
                 int[] typeAndSize = MessageUtility.parseTypeAndLength(messageTypeAndSize);
@@ -96,10 +99,7 @@ public class Server {
                 ByteBuffer message = null;
                 if (size > 0) {
                     message = ByteBuffer.allocate(size);
-                    while (message.remaining() > 0) {
-                        Future entireRead = mChannel.read(message);
-                        entireRead.get();
-                    }
+                    readFully(mChannel, message);
                     message.flip();
                 }
 
@@ -150,15 +150,33 @@ public class Server {
 
                 // responseも同じく header(type + size) + payload の形式で返す。
                 ByteBuffer responseMessage = ByteBuffer.wrap(Bytes.concat(responseHeader, serializedResponse));
-                while (responseMessage.remaining() > 0) {
-                    Future writeF = mChannel.write(responseMessage);
-                    writeF.get();
-                }
+                writeFully(mChannel, responseMessage);
             }
         } catch (Exception e) {
             try {
                 mChannel.close();
             } catch (IOException ignored) {
+            }
+        }
+    }
+
+    /** TCPフレームが分割されても、指定されたメッセージ長まで確実に送受信する。 */
+    private static void readFully(AsynchronousSocketChannel channel, ByteBuffer buffer)
+            throws Exception {
+        while (buffer.hasRemaining()) {
+            Integer bytesRead = channel.read(buffer).get();
+            if (bytesRead == null || bytesRead < 0) {
+                throw new EOFException("Client closed the connection while sending a request");
+            }
+        }
+    }
+
+    private static void writeFully(AsynchronousSocketChannel channel, ByteBuffer buffer)
+            throws Exception {
+        while (buffer.hasRemaining()) {
+            Integer bytesWritten = channel.write(buffer).get();
+            if (bytesWritten == null || bytesWritten < 0) {
+                throw new EOFException("Client closed the connection while receiving a response");
             }
         }
     }

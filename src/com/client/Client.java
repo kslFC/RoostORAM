@@ -2,11 +2,13 @@ package com.client;
 
 import java.io.BufferedInputStream;
 import java.io.DataInputStream;
+import java.io.EOFException;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.PrintStream;
 import java.net.InetSocketAddress;
+import java.net.StandardSocketOptions;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.channels.AsynchronousChannelGroup;
@@ -139,6 +141,9 @@ public class Client implements ClientInterface {
                     Configs.THREAD_FIXED,
                     Executors.defaultThreadFactory());
             mChannel = AsynchronousSocketChannel.open(mThreadGroup);
+            // 小さいORAM要求を直ちに送信し、接続は実験中を通して維持する。
+            mChannel.setOption(StandardSocketOptions.TCP_NODELAY, true);
+            mChannel.setOption(StandardSocketOptions.SO_KEEPALIVE, true);
             Future connection = mChannel.connect(serverAddress);
             connection.get();
             System.out.println("client connect to server successful!!");
@@ -1160,18 +1165,10 @@ public class Client implements ClientInterface {
             requestCounts[messageType]++;
         }
         try {
-            while (requestBuffer.remaining() > 0) {
-                Future f = mChannel.write(requestBuffer);
-                try {
-                    f.get();
-                } catch (InterruptedException | ExecutionException e) {
-                    e.printStackTrace();
-                }
-            }
+            writeFully(mChannel, requestBuffer);
 
             ByteBuffer typeAndSize = ByteBuffer.allocate(8);
-            Future typeAndSizeRead = mChannel.read(typeAndSize);
-            typeAndSizeRead.get();
+            readFully(mChannel, typeAndSize);
             typeAndSize.flip();
 
             int[] typeAndSizeInt = MessageUtility.parseTypeAndLength(typeAndSize);
@@ -1179,10 +1176,7 @@ public class Client implements ClientInterface {
             int size = typeAndSizeInt[1];
 
             ByteBuffer responseBuffer = ByteBuffer.allocate(size);
-            while (responseBuffer.remaining() > 0) {
-                Future rf = mChannel.read(responseBuffer);
-                rf.get();
-            }
+            readFully(mChannel, responseBuffer);
             responseBuffer.flip();
 
             if (type == messageType) {
@@ -1197,6 +1191,27 @@ public class Client implements ClientInterface {
             } catch (IOException e1) {}
         }
         return responseBytes;
+    }
+
+    /** TCPでは1回のread/writeで要求した全バイトを処理する保証がないため、完了まで待つ。 */
+    private static void readFully(AsynchronousSocketChannel channel, ByteBuffer buffer)
+            throws InterruptedException, ExecutionException, EOFException {
+        while (buffer.hasRemaining()) {
+            Integer bytesRead = channel.read(buffer).get();
+            if (bytesRead == null || bytesRead < 0) {
+                throw new EOFException("Server closed the connection while receiving a response");
+            }
+        }
+    }
+
+    private static void writeFully(AsynchronousSocketChannel channel, ByteBuffer buffer)
+            throws InterruptedException, ExecutionException, EOFException {
+        while (buffer.hasRemaining()) {
+            Integer bytesWritten = channel.write(buffer).get();
+            if (bytesWritten == null || bytesWritten < 0) {
+                throw new EOFException("Server closed the connection while sending a request");
+            }
+        }
     }
 
     // =========================
