@@ -70,6 +70,11 @@ public class Client implements ClientInterface {
     private long leafAssignmentNanos;
     private long delayedEvictNanos;
     private long refreshCheckNanos;
+    private long baselineReadPathNanos;
+    private long baselinePathEvictNanos;
+    private long baselineEarlyReshuffleNanos;
+    private int baselinePathEvictCount;
+    private int baselineEarlyReshuffleBucketCount;
     private int singleEvictAttempts;
     private int singleEvictSuccesses;
     private int bucketRefreshAttempts;
@@ -168,6 +173,11 @@ public class Client implements ClientInterface {
     public long getLeafAssignmentNanos() { return leafAssignmentNanos; }
     public long getDelayedEvictNanos() { return delayedEvictNanos; }
     public long getRefreshCheckNanos() { return refreshCheckNanos; }
+    public long getBaselineReadPathNanos() { return baselineReadPathNanos; }
+    public long getBaselinePathEvictNanos() { return baselinePathEvictNanos; }
+    public long getBaselineEarlyReshuffleNanos() { return baselineEarlyReshuffleNanos; }
+    public int getBaselinePathEvictCount() { return baselinePathEvictCount; }
+    public int getBaselineEarlyReshuffleBucketCount() { return baselineEarlyReshuffleBucketCount; }
     public int getSingleEvictAttempts() { return singleEvictAttempts; }
     public int getSingleEvictSuccesses() { return singleEvictSuccesses; }
     public int getBucketRefreshAttempts() { return bucketRefreshAttempts; }
@@ -189,6 +199,11 @@ public class Client implements ClientInterface {
         leafAssignmentNanos = 0L;
         delayedEvictNanos = 0L;
         refreshCheckNanos = 0L;
+        baselineReadPathNanos = 0L;
+        baselinePathEvictNanos = 0L;
+        baselineEarlyReshuffleNanos = 0L;
+        baselinePathEvictCount = 0;
+        baselineEarlyReshuffleBucketCount = 0;
         singleEvictAttempts = 0;
         singleEvictSuccesses = 0;
         bucketRefreshAttempts = 0;
@@ -588,7 +603,9 @@ public class Client implements ClientInterface {
                 lshReadMeta = read_path_prefetch_real(position, blockIndex);
                 prefetchReadNanos += System.nanoTime() - phaseStart;
             } else {
+                long phaseStart = System.nanoTime();
                 read_path(position, blockIndex);
+                baselineReadPathNanos += System.nanoTime() - phaseStart;
             }
             block = stash.find_by_blockIndex(blockIndex);
         } else if (block == null) {
@@ -661,13 +678,18 @@ public class Client implements ClientInterface {
             // baselineは既存通り、一定アクセスごとにpath単位evictを行う。
             evict_count = (evict_count + 1) % Configs.SHUFFLE_RATE;
             if (evict_count == 0) {
+                long phaseStart = System.nanoTime();
                 evict_path(math.gen_reverse_lexicographic(evict_g, Configs.BUCKET_COUNT, Configs.HEIGHT));
+                baselinePathEvictNanos += System.nanoTime() - phaseStart;
+                baselinePathEvictCount++;
                 evict_g = (evict_g + 1) % Configs.LEAF_COUNT;
             }
 
             // baselineは既存通り、dummy枯渇を防ぐearly reshuffleも維持する。
+            long phaseStart = System.nanoTime();
             BucketMetadata[] meta_list = get_metadata(position);
             early_reshuffle(position, meta_list);
+            baselineEarlyReshuffleNanos += System.nanoTime() - phaseStart;
         }
 
         return readData;
@@ -1150,6 +1172,7 @@ public class Client implements ClientInterface {
         for (int pos_run = pathID, i = 0; pos_run >= 0; pos_run = (pos_run - 1) >> 1, i++) {
             if (meta_list[i].getRead_counter() >= (Configs.DUMMY_BLOCK_COUNT - 2)) {
                 System.out.println("early reshuffle in pos " + pos_run);
+                baselineEarlyReshuffleBucketCount++;
                 read_bucket(pos_run);
                 write_bucket(pos_run);
             }
@@ -1504,12 +1527,54 @@ public class Client implements ClientInterface {
                     + " bucketRefreshAttempts=" + client.getBucketRefreshAttempts()
                     + " bucketRefreshSuccesses=" + client.getBucketRefreshSuccesses()
                     + " fallbackPathEvicts=" + client.getFallbackEvictCount());
-            resultOut.println("[LSH-REQUESTS] getMeta="
-                    + client.getRequestCount(MessageUtility.ORAM_GETMETA)
-                    + " readBlock=" + client.getRequestCount(MessageUtility.ORAM_READBLOCK)
-                    + " prefetchRead=" + client.getRequestCount(MessageUtility.ORAM_READBLOCKS_PREFETCH)
-                    + " readBucket=" + client.getRequestCount(MessageUtility.ORAM_READBUCKET)
-                    + " writeBucket=" + client.getRequestCount(MessageUtility.ORAM_WRITEBUCKET));
+        } else {
+            long measuredPhaseNs = client.getBaselineReadPathNanos()
+                    + client.getBaselinePathEvictNanos()
+                    + client.getBaselineEarlyReshuffleNanos();
+            long otherNs = Math.max(0L, totalReadNs - measuredPhaseNs);
+            resultOut.println("[BASELINE-PHASE] blockReadTotalMs="
+                    + String.format(java.util.Locale.ROOT, "%.3f",
+                            nanosToMillis(client.getBaselineReadPathNanos()))
+                    + " blockReadMeanMs="
+                    + String.format(java.util.Locale.ROOT, "%.3f",
+                            client.getServerReadCount() == 0 ? 0.0
+                                    : nanosToMillis(client.getBaselineReadPathNanos())
+                                            / client.getServerReadCount())
+                    + " pathEvictTotalMs="
+                    + String.format(java.util.Locale.ROOT, "%.3f",
+                            nanosToMillis(client.getBaselinePathEvictNanos()))
+                    + " earlyReshuffleTotalMs="
+                    + String.format(java.util.Locale.ROOT, "%.3f",
+                            nanosToMillis(client.getBaselineEarlyReshuffleNanos()))
+                    + " otherMs="
+                    + String.format(java.util.Locale.ROOT, "%.3f", nanosToMillis(otherNs)));
+            resultOut.println("[BASELINE-MAINTENANCE] pathEvicts="
+                    + client.getBaselinePathEvictCount()
+                    + " earlyReshuffleBuckets=" + client.getBaselineEarlyReshuffleBucketCount());
+        }
+
+        int getMetaRequests = client.getRequestCount(MessageUtility.ORAM_GETMETA);
+        int readBlockRequests = client.getRequestCount(MessageUtility.ORAM_READBLOCK);
+        int prefetchReadRequests = client.getRequestCount(MessageUtility.ORAM_READBLOCKS_PREFETCH);
+        int readBucketRequests = client.getRequestCount(MessageUtility.ORAM_READBUCKET);
+        int writeBucketRequests = client.getRequestCount(MessageUtility.ORAM_WRITEBUCKET);
+        String requestPrefix = useLsh ? "[LSH-REQUESTS]" : "[BASELINE-REQUESTS]";
+        resultOut.println(requestPrefix + " getMeta=" + getMetaRequests
+                + " readBlock=" + readBlockRequests
+                + " prefetchRead=" + prefetchReadRequests
+                + " readBucket=" + readBucketRequests
+                + " writeBucket=" + writeBucketRequests);
+
+        if (!useLsh) {
+            // 各RPCに対応するServerStorage呼び出し数。通信失敗がない実験での推定値。
+            int bucketFileReads = getMetaRequests * Configs.HEIGHT
+                    + readBlockRequests * Configs.HEIGHT
+                    + readBucketRequests;
+            int bucketFileWrites = readBlockRequests * Configs.HEIGHT
+                    + writeBucketRequests;
+            resultOut.println("[BASELINE-SERVER-IO-ESTIMATE] bucketFileReads=" + bucketFileReads
+                    + " bucketFileWrites=" + bucketFileWrites
+                    + " totalBucketFileOps=" + (bucketFileReads + bucketFileWrites));
         }
 
         for (int groupId = 0; groupId < accessGroups.length; groupId++) {
