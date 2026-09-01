@@ -41,6 +41,75 @@ public class Client implements ClientInterface {
 
     private static int requestID = 0;
 
+    /**
+     * 標準出力から省略した実験指標を、プロセス終了まで保持するスナップショット。
+     * volatile参照へ保存し、表示しない集計処理が不要コードとして除去されるのを防ぐ。
+     */
+    private static volatile ExperimentMetrics lastExperimentMetrics;
+
+    private static final class ExperimentMetrics {
+        final String mode;
+        final boolean useLsh;
+        final boolean useCache;
+        final long accessSeed;
+        final long oramSeed;
+        final int transitions;
+        final int totalReads;
+        final int stashHits;
+        final int serverReads;
+        final double totalReadMs;
+        final double meanReadMs;
+        final double medianReadMs;
+        final double p95ReadMs;
+        final double p99ReadMs;
+        final double stashHitRate;
+        final double hitMeanMs;
+        final double missMeanMs;
+        final long measuredPhaseNs;
+        final long otherNs;
+        final int[] requestCounts;
+        final int bucketFileReads;
+        final int bucketFileWrites;
+        final int[] groupReadCounts;
+        final int[] groupStashHitCounts;
+        final double[] groupHitRates;
+
+        ExperimentMetrics(String mode, boolean useLsh, boolean useCache,
+                long accessSeed, long oramSeed, int transitions,
+                int totalReads, int stashHits, int serverReads,
+                double totalReadMs, double meanReadMs, double medianReadMs,
+                double p95ReadMs, double p99ReadMs, double stashHitRate,
+                double hitMeanMs, double missMeanMs, long measuredPhaseNs, long otherNs,
+                int[] requestCounts, int bucketFileReads, int bucketFileWrites,
+                int[] groupReadCounts, int[] groupStashHitCounts, double[] groupHitRates) {
+            this.mode = mode;
+            this.useLsh = useLsh;
+            this.useCache = useCache;
+            this.accessSeed = accessSeed;
+            this.oramSeed = oramSeed;
+            this.transitions = transitions;
+            this.totalReads = totalReads;
+            this.stashHits = stashHits;
+            this.serverReads = serverReads;
+            this.totalReadMs = totalReadMs;
+            this.meanReadMs = meanReadMs;
+            this.medianReadMs = medianReadMs;
+            this.p95ReadMs = p95ReadMs;
+            this.p99ReadMs = p99ReadMs;
+            this.stashHitRate = stashHitRate;
+            this.hitMeanMs = hitMeanMs;
+            this.missMeanMs = missMeanMs;
+            this.measuredPhaseNs = measuredPhaseNs;
+            this.otherNs = otherNs;
+            this.requestCounts = Arrays.copyOf(requestCounts, requestCounts.length);
+            this.bucketFileReads = bucketFileReads;
+            this.bucketFileWrites = bucketFileWrites;
+            this.groupReadCounts = Arrays.copyOf(groupReadCounts, groupReadCounts.length);
+            this.groupStashHitCounts = Arrays.copyOf(groupStashHitCounts, groupStashHitCounts.length);
+            this.groupHitRates = Arrays.copyOf(groupHitRates, groupHitRates.length);
+        }
+    }
+
     protected InetSocketAddress serverAddress;
     protected AsynchronousChannelGroup mThreadGroup;
     protected AsynchronousSocketChannel mChannel;
@@ -1302,7 +1371,7 @@ public class Client implements ClientInterface {
     /**
      * 実験main:
      * 1) data/0.bin～data/23.binをランダムleafでORAMへWRITEする。
-     * 2) 3アクセス群を100%の確率で遷移しながら100回READする。
+     * 2) 3アクセス群を100%の確率で遷移しながら300回READする。
      * 3) LSH有無とcache有無の4モードでhit率、READレイテンシ、通信回数を集計する。
      * LSHクラスタはアクセス群を使わず、WRITE前に全.binのhashだけから自動構築する。
      */
@@ -1365,7 +1434,7 @@ public class Client implements ClientInterface {
 
         int nBlocks = 24;
         String dataDir = "data"; // 例: data/0.bin
-        int readIterations = 100;
+        int readIterations = 300;
         int currentGroup = 0;
         double transitionProbability = 1.00;
         if (args.length > 2) {
@@ -1486,131 +1555,77 @@ public class Client implements ClientInterface {
         long[] sortedReadLatenciesNs = Arrays.copyOf(readLatenciesNs, readLatenciesNs.length);
         Arrays.sort(sortedReadLatenciesNs);
 
-        resultOut.println("[SUMMARY] mode=" + experimentMode
-                + " lsh=" + useLsh
-                + " cache=" + useCache
-                + " accessSeed=" + accessSeed
-                + " oramSeed=" + oramSeed);
-        resultOut.println("[SUMMARY] totalReads=" + client.getReadCount()
-                + " stashHits=" + client.getStashHitCount()
-                + " serverReads=" + client.getServerReadCount()
-                + " stashHitRate=" + String.format(java.util.Locale.ROOT, "%.4f",
-                        client.getReadCount() == 0 ? 0.0
-                                : (double) client.getStashHitCount() / client.getReadCount())
-                + " transitions=" + transitionCount);
-        resultOut.println("[LATENCY] scope=readOnly warmupReads=0 measuredReads=" + readIterations
-                + " totalMs=" + String.format(java.util.Locale.ROOT, "%.3f", nanosToMillis(totalReadNs))
-                + " meanMs=" + String.format(java.util.Locale.ROOT, "%.3f",
-                        nanosToMillis(totalReadNs) / readIterations)
-                + " medianMs=" + String.format(java.util.Locale.ROOT, "%.3f",
-                        medianMillis(sortedReadLatenciesNs))
-                + " p95Ms=" + String.format(java.util.Locale.ROOT, "%.3f",
-                        percentileMillis(sortedReadLatenciesNs, 0.95))
-                + " p99Ms=" + String.format(java.util.Locale.ROOT, "%.3f",
-                        percentileMillis(sortedReadLatenciesNs, 0.99)));
+        // 表示を省略する指標も、後から計測方法を戻せるよう従来どおり計算して保持する。
+        double totalReadMs = nanosToMillis(totalReadNs);
+        double meanReadMs = totalReadMs / readIterations;
+        double medianReadMs = medianMillis(sortedReadLatenciesNs);
+        double p95ReadMs = percentileMillis(sortedReadLatenciesNs, 0.95);
+        double p99ReadMs = percentileMillis(sortedReadLatenciesNs, 0.99);
+        double stashHitRate = client.getReadCount() == 0 ? 0.0
+                : (double) client.getStashHitCount() / client.getReadCount();
 
-        if (measuredHitCount > 0) {
-            long hitTotalNs = 0L;
-            for (int i = 0; i < measuredHitCount; i++) hitTotalNs += hitLatenciesNs[i];
-            resultOut.println("[LATENCY-HIT] reads=" + measuredHitCount
-                    + " meanMs=" + String.format(java.util.Locale.ROOT, "%.3f",
-                            nanosToMillis(hitTotalNs) / measuredHitCount));
-        }
-        if (measuredMissCount > 0) {
-            long missTotalNs = 0L;
-            for (int i = 0; i < measuredMissCount; i++) missTotalNs += missLatenciesNs[i];
-            resultOut.println("[LATENCY-MISS] reads=" + measuredMissCount
-                    + " meanMs=" + String.format(java.util.Locale.ROOT, "%.3f",
-                            nanosToMillis(missTotalNs) / measuredMissCount));
-        }
+        long hitTotalNs = 0L;
+        for (int i = 0; i < measuredHitCount; i++) hitTotalNs += hitLatenciesNs[i];
+        double hitMeanMs = measuredHitCount == 0 ? 0.0
+                : nanosToMillis(hitTotalNs) / measuredHitCount;
+        long missTotalNs = 0L;
+        for (int i = 0; i < measuredMissCount; i++) missTotalNs += missLatenciesNs[i];
+        double missMeanMs = measuredMissCount == 0 ? 0.0
+                : nanosToMillis(missTotalNs) / measuredMissCount;
 
+        long measuredPhaseNs;
         if (useLsh) {
-            long measuredPhaseNs = client.getPrefetchReadNanos()
+            measuredPhaseNs = client.getPrefetchReadNanos()
                     + client.getLeafAssignmentNanos()
                     + client.getDelayedEvictNanos()
                     + client.getRefreshCheckNanos();
-            long otherNs = Math.max(0L, totalReadNs - measuredPhaseNs);
-            resultOut.println("[LSH-PHASE] prefetchTotalMs="
-                    + String.format(java.util.Locale.ROOT, "%.3f",
-                            nanosToMillis(client.getPrefetchReadNanos()))
-                    + " prefetchMeanMs="
-                    + String.format(java.util.Locale.ROOT, "%.3f",
-                            client.getServerReadCount() == 0 ? 0.0
-                                    : nanosToMillis(client.getPrefetchReadNanos()) / client.getServerReadCount())
-                    + " leafAssignmentTotalMs="
-                    + String.format(java.util.Locale.ROOT, "%.3f",
-                            nanosToMillis(client.getLeafAssignmentNanos()))
-                    + " delayedEvictTotalMs="
-                    + String.format(java.util.Locale.ROOT, "%.3f",
-                            nanosToMillis(client.getDelayedEvictNanos()))
-                    + " refreshTotalMs="
-                    + String.format(java.util.Locale.ROOT, "%.3f",
-                            nanosToMillis(client.getRefreshCheckNanos()))
-                    + " otherMs="
-                    + String.format(java.util.Locale.ROOT, "%.3f", nanosToMillis(otherNs)));
-            resultOut.println("[LSH-MAINTENANCE] singleEvictAttempts=" + client.getSingleEvictAttempts()
-                    + " singleEvictSuccesses=" + client.getSingleEvictSuccesses()
-                    + " bucketRefreshAttempts=" + client.getBucketRefreshAttempts()
-                    + " bucketRefreshSuccesses=" + client.getBucketRefreshSuccesses()
-                    + " fallbackPathEvicts=" + client.getFallbackEvictCount());
         } else {
-            long measuredPhaseNs = client.getBaselineReadPathNanos()
+            measuredPhaseNs = client.getBaselineReadPathNanos()
                     + client.getBaselinePathEvictNanos()
                     + client.getBaselineEarlyReshuffleNanos();
-            long otherNs = Math.max(0L, totalReadNs - measuredPhaseNs);
-            resultOut.println("[BASELINE-PHASE] blockReadTotalMs="
-                    + String.format(java.util.Locale.ROOT, "%.3f",
-                            nanosToMillis(client.getBaselineReadPathNanos()))
-                    + " blockReadMeanMs="
-                    + String.format(java.util.Locale.ROOT, "%.3f",
-                            client.getServerReadCount() == 0 ? 0.0
-                                    : nanosToMillis(client.getBaselineReadPathNanos())
-                                            / client.getServerReadCount())
-                    + " pathEvictTotalMs="
-                    + String.format(java.util.Locale.ROOT, "%.3f",
-                            nanosToMillis(client.getBaselinePathEvictNanos()))
-                    + " earlyReshuffleTotalMs="
-                    + String.format(java.util.Locale.ROOT, "%.3f",
-                            nanosToMillis(client.getBaselineEarlyReshuffleNanos()))
-                    + " otherMs="
-                    + String.format(java.util.Locale.ROOT, "%.3f", nanosToMillis(otherNs)));
-            resultOut.println("[BASELINE-MAINTENANCE] pathEvicts="
-                    + client.getBaselinePathEvictCount()
-                    + " earlyReshuffleBuckets=" + client.getBaselineEarlyReshuffleBucketCount());
         }
+        long otherNs = Math.max(0L, totalReadNs - measuredPhaseNs);
 
         int getMetaRequests = client.getRequestCount(MessageUtility.ORAM_GETMETA);
         int readBlockRequests = client.getRequestCount(MessageUtility.ORAM_READBLOCK);
         int prefetchReadRequests = client.getRequestCount(MessageUtility.ORAM_READBLOCKS_PREFETCH);
         int readBucketRequests = client.getRequestCount(MessageUtility.ORAM_READBUCKET);
         int writeBucketRequests = client.getRequestCount(MessageUtility.ORAM_WRITEBUCKET);
-        String requestPrefix = useLsh ? "[LSH-REQUESTS]" : "[BASELINE-REQUESTS]";
-        resultOut.println(requestPrefix + " getMeta=" + getMetaRequests
-                + " readBlock=" + readBlockRequests
-                + " prefetchRead=" + prefetchReadRequests
-                + " readBucket=" + readBucketRequests
-                + " writeBucket=" + writeBucketRequests);
-
+        int bucketFileReads = 0;
+        int bucketFileWrites = 0;
         if (!useLsh) {
             // 各RPCに対応するServerStorage呼び出し数。通信失敗がない実験での推定値。
-            int bucketFileReads = getMetaRequests * Configs.HEIGHT
+            bucketFileReads = getMetaRequests * Configs.HEIGHT
                     + readBlockRequests * Configs.HEIGHT
                     + readBucketRequests;
-            int bucketFileWrites = readBlockRequests * Configs.HEIGHT
+            bucketFileWrites = readBlockRequests * Configs.HEIGHT
                     + writeBucketRequests;
-            resultOut.println("[BASELINE-SERVER-IO-ESTIMATE] bucketFileReads=" + bucketFileReads
-                    + " bucketFileWrites=" + bucketFileWrites
-                    + " totalBucketFileOps=" + (bucketFileReads + bucketFileWrites));
         }
 
+        double[] groupHitRates = new double[accessGroups.length];
         for (int groupId = 0; groupId < accessGroups.length; groupId++) {
-            double groupHitRate = groupReadCount[groupId] == 0 ? 0.0
+            groupHitRates[groupId] = groupReadCount[groupId] == 0 ? 0.0
                     : (double) groupStashHitCount[groupId] / groupReadCount[groupId];
-            resultOut.println("[SUMMARY-GROUP] group=" + groupId
-                    + " blocks=" + Arrays.toString(accessGroups[groupId])
-                    + " reads=" + groupReadCount[groupId]
-                    + " stashHits=" + groupStashHitCount[groupId]
-                    + " stashHitRate=" + String.format(java.util.Locale.ROOT, "%.4f", groupHitRate));
         }
+
+        int[] retainedRequestCounts = {
+                getMetaRequests,
+                readBlockRequests,
+                prefetchReadRequests,
+                readBucketRequests,
+                writeBucketRequests
+        };
+        lastExperimentMetrics = new ExperimentMetrics(
+                experimentMode, useLsh, useCache, accessSeed, oramSeed, transitionCount,
+                client.getReadCount(), client.getStashHitCount(), client.getServerReadCount(),
+                totalReadMs, meanReadMs, medianReadMs, p95ReadMs, p99ReadMs, stashHitRate,
+                hitMeanMs, missMeanMs, measuredPhaseNs, otherNs, retainedRequestCounts,
+                bucketFileReads, bucketFileWrites, groupReadCount, groupStashHitCount, groupHitRates);
+
+        // 標準出力は実験で必要な総レイテンシとstash hit率だけに限定する。
+        resultOut.println("[LATENCY] totalMs="
+                + String.format(java.util.Locale.ROOT, "%.3f", totalReadMs));
+        resultOut.println("[SUMMARY] stashHitRate="
+                + String.format(java.util.Locale.ROOT, "%.4f", stashHitRate));
     }
 }
