@@ -11,6 +11,12 @@ import java.nio.channels.AsynchronousServerSocketChannel;
 import java.nio.channels.AsynchronousSocketChannel;
 import java.nio.channels.CompletionHandler;
 import java.util.Arrays;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.locks.Lock;
@@ -180,6 +186,11 @@ public class Server implements ServerInterface {
 					responseHeader = MessageUtility.createMessageHeaderBytes(
 							MessageUtility.ORAM_WRITEBUCKET, serializedResponse.length);
 				}
+				if (type == MessageUtility.ORAM_BATCH_SINGLE_EVICT) {
+					serializedResponse = batchSingleEvict(message);
+					responseHeader = MessageUtility.createMessageHeaderBytes(
+							MessageUtility.ORAM_BATCH_SINGLE_EVICT, serializedResponse.length);
+				}
 				// send response to client
 				ByteBuffer responseMessage = ByteBuffer.wrap(Bytes.concat(responseHeader, serializedResponse));
 				while (responseMessage.remaining() > 0) {
@@ -194,6 +205,102 @@ public class Server implements ServerInterface {
 
 			}
 		}
+	}
+
+	/** Batch delayed block placements; every block stays on its own assigned path. */
+	private byte[] batchSingleEvict(ByteBuffer request) throws IOException {
+		int candidateCount = request.getInt();
+		int seedCount = request.getInt();
+		if (candidateCount < 0 || candidateCount > Configs.MAX_SINGLE_EVICT_PER_ACCESS
+				|| seedCount < 0 || seedCount > Configs.HEIGHT) {
+			throw new IOException("Invalid batch single-evict request counts");
+		}
+
+		int bucketByteLen = Configs.Z * (Configs.BLOCK_DATA_LEN + 4 + 4);
+		Map<Integer, Bucket> buckets = new LinkedHashMap<Integer, Bucket>();
+		Set<Integer> seededBucketIds = new LinkedHashSet<Integer>();
+		for (int i = 0; i < seedCount; i++) {
+			int bucketId = request.getInt();
+			byte[] bucketBytes = new byte[bucketByteLen];
+			request.get(bucketBytes);
+			buckets.put(bucketId, seria.bucketFromSerializable(bucketBytes));
+			seededBucketIds.add(bucketId);
+		}
+
+		List<Integer> blockIds = new ArrayList<Integer>(candidateCount);
+		List<Integer> leaves = new ArrayList<Integer>(candidateCount);
+		List<byte[]> blockData = new ArrayList<byte[]>(candidateCount);
+		Set<Integer> pathBucketIds = new LinkedHashSet<Integer>();
+		for (int i = 0; i < candidateCount; i++) {
+			int blockId = request.getInt();
+			int leaf = request.getInt();
+			byte[] data = new byte[Configs.BLOCK_DATA_LEN];
+			request.get(data);
+			if (blockId < 0 || blockId >= Configs.BLOCK_COUNT
+					|| leaf < Configs.LEAF_START || leaf >= Configs.BUCKET_COUNT) {
+				throw new IOException("Invalid block or leaf in batch single-evict request");
+			}
+			blockIds.add(blockId);
+			leaves.add(leaf);
+			blockData.add(data);
+			for (int node = leaf; node >= 0; node = (node - 1) >> 1) {
+				pathBucketIds.add(node);
+				if (node == 0) break;
+			}
+		}
+
+		int reusedSeeds = 0;
+		for (int seedId : seededBucketIds) {
+			if (pathBucketIds.contains(seedId)) reusedSeeds++;
+		}
+		int bucketReads = 0;
+		for (int bucketId : pathBucketIds) {
+			if (!buckets.containsKey(bucketId)) {
+				buckets.put(bucketId, storage.get_bucket(bucketId));
+				bucketReads++;
+			}
+		}
+
+		int successMask = 0;
+		Set<Integer> changedBuckets = new LinkedHashSet<Integer>();
+		for (int i = 0; i < candidateCount; i++) {
+			int blockId = blockIds.get(i);
+			int leaf = leaves.get(i);
+			int destination = -1;
+			for (int node = leaf; node >= 0; node = (node - 1) >> 1) {
+				Bucket bucket = buckets.get(node);
+				Block availableSlot = null;
+				for (Block slot : bucket.getBlocks()) {
+					if (slot.getIndex() == blockId) {
+						availableSlot = slot;
+						break;
+					}
+					if (availableSlot == null && slot.getIndex() == -1) availableSlot = slot;
+				}
+				if (availableSlot != null) {
+					availableSlot.setLeaf_id(leaf);
+					availableSlot.setIndex(blockId);
+					availableSlot.setData(blockData.get(i));
+					destination = node;
+					break;
+				}
+				if (node == 0) break;
+			}
+			if (destination >= 0) {
+				successMask |= (1 << i);
+				changedBuckets.add(destination);
+			}
+		}
+
+		for (int bucketId : changedBuckets) {
+			storage.set_bucket(bucketId, buckets.get(bucketId));
+		}
+		return ByteBuffer.allocate(16)
+				.putInt(successMask)
+				.putInt(bucketReads)
+				.putInt(reusedSeeds)
+				.putInt(changedBuckets.size())
+				.array();
 	}
 
 	@Override

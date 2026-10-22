@@ -44,6 +44,7 @@ public class Client implements ClientInterface{
 	private int singleEvictSuccesses;
 	private int singleEvictBucketReads;
 	private int singleEvictBucketReuses;
+	private int singleEvictBatchRequests;
 	private int fallbackPathEvictCount;
 	private int fallbackEvictCursor;
 	private int lshAssignmentCount;
@@ -184,7 +185,9 @@ public class Client implements ClientInterface{
 		// would overwrite blocks that were already on the server. Keep those blocks
 		// cached until a future READ miss provides the complete path to rebuild.
 		if (cacheHit) {
-			delayed_single_evict_after_access(blockIndex, useLshLeafAssignment, -1, null);
+			// Age the delay on every READ, but evict only when a cache miss already
+			// requires a server round trip.
+			delayed_single_evict_after_access(blockIndex, false, useLshLeafAssignment, -1, null);
 			return returndata;
 		}
 		// get blocks from client stash to proper bucket
@@ -216,9 +219,9 @@ public class Client implements ClientInterface{
 			if (useLshLeafAssignment) {
 				// The just-written path is still available in memory. Single eviction
 				// reuses its shared buckets instead of fetching the same bucket again.
-				delayed_single_evict_after_access(blockIndex, true, position, bucket_list);
+				delayed_single_evict_after_access(blockIndex, true, true, position, bucket_list);
 			} else {
-				delayed_single_evict_after_access(blockIndex, false, -1, null);
+				delayed_single_evict_after_access(blockIndex, true, false, -1, null);
 			}
 		}
 		bucket_list = null;
@@ -258,6 +261,10 @@ public class Client implements ClientInterface{
 		return singleEvictBucketReuses;
 	}
 
+	public int getSingleEvictBatchRequests() {
+		return singleEvictBatchRequests;
+	}
+
 	public int getFallbackPathEvictCount() {
 		return fallbackPathEvictCount;
 	}
@@ -270,8 +277,8 @@ public class Client implements ClientInterface{
 		return lshClusterCount;
 	}
 
-	/** Age stash blocks after each cached READ and evict expired blocks immediately. */
-	private void delayed_single_evict_after_access(int accessedBlockIndex, boolean targetOnly,
+	/** Age stash blocks on each READ; perform delayed eviction only on a cache miss. */
+	private void delayed_single_evict_after_access(int accessedBlockIndex, boolean cacheMiss, boolean targetOnly,
 			int reusablePathLeaf, Bucket[] reusablePathBuckets) {
 		for (Block block : stash.blocksSnapshot()) {
 			if (block.getIndex() != accessedBlockIndex) {
@@ -279,22 +286,27 @@ public class Client implements ClientInterface{
 			}
 		}
 
-		Set<Integer> attempted = new HashSet<Integer>();
-		int evictionsThisAccess = 0;
-		while (evictionsThisAccess < Configs.MAX_SINGLE_EVICT_PER_ACCESS) {
-			Block candidate = selectDelayedEvictCandidate(accessedBlockIndex, attempted);
-			if (candidate == null) {
-				break;
+		if (!cacheMiss) {
+			return;
+		}
+
+		if (targetOnly) {
+			batch_single_evict_target_only(accessedBlockIndex, reusablePathLeaf, reusablePathBuckets);
+		} else {
+			Set<Integer> attempted = new HashSet<Integer>();
+			int evictionsThisAccess = 0;
+			while (evictionsThisAccess < Configs.MAX_SINGLE_EVICT_PER_ACCESS) {
+				Block candidate = selectDelayedEvictCandidate(accessedBlockIndex, attempted);
+				if (candidate == null) break;
+				attempted.add(candidate.getIndex());
+				singleEvictAttempts++;
+				if (single_evict_block(candidate, false, -1, null)) {
+					singleEvictSuccesses++;
+				} else {
+					candidate.setEvictCount(0);
+				}
+				evictionsThisAccess++;
 			}
-			attempted.add(candidate.getIndex());
-			singleEvictAttempts++;
-			if (single_evict_block(candidate, targetOnly, reusablePathLeaf, reusablePathBuckets)) {
-				singleEvictSuccesses++;
-			} else {
-				// Retain it for later retry if its current path has no free bucket slot.
-				candidate.setEvictCount(0);
-			}
-			evictionsThisAccess++;
 		}
 
 		// Retain Roost's emergency path-eviction fallback for unusually large stashes.
@@ -308,6 +320,61 @@ public class Client implements ClientInterface{
 				writePathFromStash(leaf);
 			}
 			fallbackPathEvictCount++;
+		}
+	}
+
+	/** Batch expired LSH candidates so shared server buckets are read/written once. */
+	private void batch_single_evict_target_only(int accessedBlockIndex,
+			int reusablePathLeaf, Bucket[] reusablePathBuckets) {
+		List<Block> candidates = new ArrayList<Block>();
+		Set<Integer> attempted = new HashSet<Integer>();
+		while (candidates.size() < Configs.MAX_SINGLE_EVICT_PER_ACCESS) {
+			Block candidate = selectDelayedEvictCandidate(accessedBlockIndex, attempted);
+			if (candidate == null) break;
+			attempted.add(candidate.getIndex());
+			candidates.add(candidate);
+		}
+		if (candidates.isEmpty()) return;
+
+		int seedCount = reusablePathBuckets == null ? 0 : reusablePathBuckets.length;
+		int bucketSize = Configs.Z * (Configs.BLOCK_DATA_LEN + 4 + 4);
+		int requestSize = 8 + seedCount * (4 + bucketSize)
+				+ candidates.size() * (8 + Configs.BLOCK_DATA_LEN);
+		ByteBuffer request = ByteBuffer.allocate(requestSize);
+		request.putInt(candidates.size());
+		request.putInt(seedCount);
+		if (seedCount > 0) {
+			int bucketId = reusablePathLeaf;
+			for (Bucket bucket : reusablePathBuckets) {
+				request.putInt(bucketId);
+				request.put(seria.bucketSerializable(bucket));
+				bucketId = bucketId == 0 ? -1 : (bucketId - 1) >> 1;
+			}
+		}
+		for (Block candidate : candidates) {
+			request.putInt(candidate.getIndex());
+			request.putInt(candidate.getLeaf_id());
+			request.put(candidate.getData());
+		}
+		byte[] body = request.array();
+		byte[] header = MessageUtility.createMessageHeaderBytes(
+				MessageUtility.ORAM_BATCH_SINGLE_EVICT, body.length);
+		singleEvictAttempts += candidates.size();
+		singleEvictBatchRequests++;
+		byte[] response = sendAndGetMessage(
+				ByteBuffer.wrap(Bytes.concat(header, body)), MessageUtility.ORAM_BATCH_SINGLE_EVICT);
+		if (response == null || response.length != 16) return;
+
+		ByteBuffer result = ByteBuffer.wrap(response);
+		int successMask = result.getInt();
+		singleEvictBucketReads += result.getInt();
+		singleEvictBucketReuses += result.getInt();
+		result.getInt(); // Unique bucket writes.
+		for (int i = 0; i < candidates.size(); i++) {
+			if ((successMask & (1 << i)) != 0
+					&& stash.remove_by_index(candidates.get(i).getIndex()) != null) {
+				singleEvictSuccesses++;
+			}
 		}
 	}
 
@@ -1105,6 +1172,7 @@ public class Client implements ClientInterface{
 				+ " singleEvictSuccesses=" + client.getSingleEvictSuccesses()
 				+ " singleEvictBucketReads=" + client.getSingleEvictBucketReads()
 				+ " singleEvictBucketReuses=" + client.getSingleEvictBucketReuses()
+				+ " singleEvictBatchRequests=" + client.getSingleEvictBatchRequests()
 				+ " fallbackPathEvicts=" + client.getFallbackPathEvictCount()
 				+ " stashSize=" + client.stash.size()
 				+ " dataMismatches=" + dataMismatches);
