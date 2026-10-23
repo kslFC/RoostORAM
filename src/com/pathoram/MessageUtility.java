@@ -14,7 +14,6 @@ public class MessageUtility {
 	public static final int ORAM_CLOSE = 3;
 	public static final int ORAM_READBUCKET = 4;
 	public static final int ORAM_WRITEBUCKET = 5;
-	public static final int ORAM_BATCH_SINGLE_EVICT = 6;
 	
 	//parse message received from server
 	public static int[] parseTypeAndLength(ByteBuffer b) {

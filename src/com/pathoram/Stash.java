@@ -38,9 +38,33 @@ public class Stash {
 		return stash_hash.size();
 	}
 
-	/** Snapshot used while selecting delayed-eviction candidates. */
-	public List<Block> blocksSnapshot() {
-		return new ArrayList<Block>(stash_hash.values());
+	/** Age all cached blocks except the one accessed by the current READ. */
+	public void decrementEvictCountsExcept(int excludedIndex) {
+		for (Block block : stash_hash.values()) {
+			if (block.getIndex() != excludedIndex) block.decrementEvictCount();
+		}
+	}
+
+	/** Return at most limit expired blocks, without copying the full stash. */
+	public List<Block> expiredBlocks(int excludedIndex, java.util.Set<Integer> excludedIndices, int limit) {
+		if (limit <= 0) return new ArrayList<Block>();
+		List<Block> expired = new ArrayList<Block>(Math.min(limit, stash_hash.size()));
+		for (Block block : stash_hash.values()) {
+			if (block.getIndex() == excludedIndex || block.getEvictCount() > 0
+					|| excludedIndices.contains(block.getIndex())) continue;
+			int insertionPoint = 0;
+			while (insertionPoint < expired.size()
+					&& expired.get(insertionPoint).getEvictCount() <= block.getEvictCount()) {
+				insertionPoint++;
+			}
+			if (insertionPoint < limit) {
+				expired.add(insertionPoint, block);
+				if (expired.size() > limit) expired.remove(limit);
+			} else if (expired.size() < limit) {
+				expired.add(block);
+			}
+		}
+		return expired;
 	}
 
 	/** Remove and return one block, for future single-block eviction support. */

@@ -20,11 +20,11 @@ import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import java.security.SecureRandom;
-import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -42,11 +42,7 @@ public class Client implements ClientInterface{
 	private int serverReadCount;
 	private int singleEvictAttempts;
 	private int singleEvictSuccesses;
-	private int singleEvictBucketReads;
-	private int singleEvictBucketReuses;
-	private int singleEvictBatchRequests;
-	private int fallbackPathEvictCount;
-	private int fallbackEvictCursor;
+	private int singleEvictPathRequests;
 	private int lshAssignmentCount;
 	private int lshClusterCount;
 	
@@ -187,7 +183,7 @@ public class Client implements ClientInterface{
 		if (cacheHit) {
 			// Age the delay on every READ, but evict only when a cache miss already
 			// requires a server round trip.
-			delayed_single_evict_after_access(blockIndex, false, useLshLeafAssignment, -1, null);
+			delayed_single_evict_after_access(blockIndex, false);
 			return returndata;
 		}
 		// get blocks from client stash to proper bucket
@@ -216,13 +212,7 @@ public class Client implements ClientInterface{
 		//write path
 		writePath(position, bucket_list);
 		if (op == Operation.READ && (useReadCache || useLshLeafAssignment)) {
-			if (useLshLeafAssignment) {
-				// The just-written path is still available in memory. Single eviction
-				// reuses its shared buckets instead of fetching the same bucket again.
-				delayed_single_evict_after_access(blockIndex, true, true, position, bucket_list);
-			} else {
-				delayed_single_evict_after_access(blockIndex, true, false, -1, null);
-			}
+			delayed_single_evict_after_access(blockIndex, true);
 		}
 		bucket_list = null;
 		
@@ -253,20 +243,8 @@ public class Client implements ClientInterface{
 		return singleEvictSuccesses;
 	}
 
-	public int getSingleEvictBucketReads() {
-		return singleEvictBucketReads;
-	}
-
-	public int getSingleEvictBucketReuses() {
-		return singleEvictBucketReuses;
-	}
-
-	public int getSingleEvictBatchRequests() {
-		return singleEvictBatchRequests;
-	}
-
-	public int getFallbackPathEvictCount() {
-		return fallbackPathEvictCount;
+	public int getSingleEvictPathRequests() {
+		return singleEvictPathRequests;
 	}
 
 	public int getLshAssignmentCount() {
@@ -278,211 +256,55 @@ public class Client implements ClientInterface{
 	}
 
 	/** Age stash blocks on each READ; perform delayed eviction only on a cache miss. */
-	private void delayed_single_evict_after_access(int accessedBlockIndex, boolean cacheMiss, boolean targetOnly,
-			int reusablePathLeaf, Bucket[] reusablePathBuckets) {
-		for (Block block : stash.blocksSnapshot()) {
-			if (block.getIndex() != accessedBlockIndex) {
-				block.decrementEvictCount();
-			}
-		}
+	private void delayed_single_evict_after_access(int accessedBlockIndex, boolean cacheMiss) {
+		stash.decrementEvictCountsExcept(accessedBlockIndex);
 
 		if (!cacheMiss) {
 			return;
 		}
 
-		if (targetOnly) {
-			batch_single_evict_target_only(accessedBlockIndex, reusablePathLeaf, reusablePathBuckets);
-		} else {
-			Set<Integer> attempted = new HashSet<Integer>();
-			int evictionsThisAccess = 0;
-			while (evictionsThisAccess < Configs.MAX_SINGLE_EVICT_PER_ACCESS) {
-				Block candidate = selectDelayedEvictCandidate(accessedBlockIndex, attempted);
-				if (candidate == null) break;
-				attempted.add(candidate.getIndex());
-				singleEvictAttempts++;
-				if (single_evict_block(candidate, false, -1, null)) {
-					singleEvictSuccesses++;
-				} else {
-					candidate.setEvictCount(0);
-				}
-				evictionsThisAccess++;
-			}
-		}
+		List<Block> candidates = stash.expiredBlocks(accessedBlockIndex, Collections.emptySet(),
+				Configs.MAX_SINGLE_EVICT_PER_ACCESS);
+		evictExpiredBlocksByLeaf(candidates);
 
-		// Retain Roost's emergency path-eviction fallback for unusually large stashes.
-		if (stash.size() > Configs.HARD_STASH_LIMIT) {
-			int leaf = Configs.LEAF_START + (fallbackEvictCursor % Configs.LEAF_COUNT);
-			fallbackEvictCursor = (fallbackEvictCursor + 1) % Configs.LEAF_COUNT;
-			readPath(leaf);
-			if (useLshLeafAssignment) {
-				writePath(leaf, buildLshPathFromStash(leaf, -1, false));
-			} else {
-				writePathFromStash(leaf);
-			}
-			fallbackPathEvictCount++;
-		}
 	}
 
-	/** Batch expired LSH candidates so shared server buckets are read/written once. */
-	private void batch_single_evict_target_only(int accessedBlockIndex,
-			int reusablePathLeaf, Bucket[] reusablePathBuckets) {
-		List<Block> candidates = new ArrayList<Block>();
-		Set<Integer> attempted = new HashSet<Integer>();
-		while (candidates.size() < Configs.MAX_SINGLE_EVICT_PER_ACCESS) {
-			Block candidate = selectDelayedEvictCandidate(accessedBlockIndex, attempted);
-			if (candidate == null) break;
-			attempted.add(candidate.getIndex());
-			candidates.add(candidate);
-		}
+	private void evictExpiredBlocksByLeaf(List<Block> candidates) {
 		if (candidates.isEmpty()) return;
-
-		int seedCount = reusablePathBuckets == null ? 0 : reusablePathBuckets.length;
-		int bucketSize = Configs.Z * (Configs.BLOCK_DATA_LEN + 4 + 4);
-		int requestSize = 8 + seedCount * (4 + bucketSize)
-				+ candidates.size() * (8 + Configs.BLOCK_DATA_LEN);
-		ByteBuffer request = ByteBuffer.allocate(requestSize);
-		request.putInt(candidates.size());
-		request.putInt(seedCount);
-		if (seedCount > 0) {
-			int bucketId = reusablePathLeaf;
-			for (Bucket bucket : reusablePathBuckets) {
-				request.putInt(bucketId);
-				request.put(seria.bucketSerializable(bucket));
-				bucketId = bucketId == 0 ? -1 : (bucketId - 1) >> 1;
-			}
+		Map<Integer, List<Block>> byLeaf = new TreeMap<Integer, List<Block>>();
+		for (Block block : candidates) {
+			byLeaf.computeIfAbsent(block.getLeaf_id(), ignored -> new ArrayList<Block>()).add(block);
 		}
-		for (Block candidate : candidates) {
-			request.putInt(candidate.getIndex());
-			request.putInt(candidate.getLeaf_id());
-			request.put(candidate.getData());
-		}
-		byte[] body = request.array();
-		byte[] header = MessageUtility.createMessageHeaderBytes(
-				MessageUtility.ORAM_BATCH_SINGLE_EVICT, body.length);
 		singleEvictAttempts += candidates.size();
-		singleEvictBatchRequests++;
-		byte[] response = sendAndGetMessage(
-				ByteBuffer.wrap(Bytes.concat(header, body)), MessageUtility.ORAM_BATCH_SINGLE_EVICT);
-		if (response == null || response.length != 16) return;
-
-		ByteBuffer result = ByteBuffer.wrap(response);
-		int successMask = result.getInt();
-		singleEvictBucketReads += result.getInt();
-		singleEvictBucketReuses += result.getInt();
-		result.getInt(); // Unique bucket writes.
-		for (int i = 0; i < candidates.size(); i++) {
-			if ((successMask & (1 << i)) != 0
-					&& stash.remove_by_index(candidates.get(i).getIndex()) != null) {
-				singleEvictSuccesses++;
+		for (Map.Entry<Integer, List<Block>> entry : byLeaf.entrySet()) {
+			int leaf = entry.getKey();
+			if (leaf < Configs.LEAF_START || leaf >= Configs.BUCKET_COUNT) continue;
+			Bucket[] path = readPathBuckets(leaf);
+			singleEvictPathRequests++;
+			for (Block candidate : entry.getValue()) {
+				Block current = stash.find_by_index(candidate.getIndex());
+				if (current == null || current.getEvictCount() > 0 || current.getLeaf_id() != leaf) continue;
+				if (placeExpiredBlockOnPath(path, leaf, current)
+						&& stash.remove_by_index(current.getIndex()) != null) {
+					singleEvictSuccesses++;
+				}
 			}
+			writePath(leaf, path);
 		}
 	}
 
-	private Block selectDelayedEvictCandidate(int accessedBlockIndex, Set<Integer> attempted) {
-		Block oldest = null;
-		for (Block block : stash.blocksSnapshot()) {
-			int index = block.getIndex();
-			if (index == accessedBlockIndex || attempted.contains(index)
-					|| block.getEvictCount() > 0) {
-				continue;
-			}
-			if (oldest == null || block.getEvictCount() < oldest.getEvictCount()) {
-				oldest = block;
-			}
-		}
-		return oldest;
-	}
-
-	/** Evict the expired block and its peers assigned to the exact same leaf path. */
-	private boolean single_evict_block(Block target, boolean targetOnly,
-			int reusablePathLeaf, Bucket[] reusablePathBuckets) {
-		if (target == null) {
-			return false;
-		}
-		int leaf = target.getLeaf_id();
-		if (leaf < Configs.LEAF_START || leaf >= Configs.BUCKET_COUNT) {
-			return false;
-		}
-		if (targetOnly) {
-			return single_evict_target_only(target, leaf, reusablePathLeaf, reusablePathBuckets);
-		}
-
-		readPath(leaf);
-		writePathFromStashForLeaf(leaf, target.getIndex());
-		boolean evicted = stash.find_by_index(target.getIndex()) == null;
-		if (evicted) {
-			return true;
-		}
-		return false;
-	}
-
-	/** Roost-style LSH eviction: move only the selected stash block into one free bucket slot. */
-	private boolean single_evict_target_only(Block target, int leaf,
-			int reusablePathLeaf, Bucket[] reusablePathBuckets) {
-		for (int bucketId : pathFromRootToLeaf(leaf)) {
-			Bucket bucket = findReusablePathBucket(bucketId, reusablePathLeaf, reusablePathBuckets);
-			if (bucket != null) {
-				singleEvictBucketReuses++;
-			} else {
-				singleEvictBucketReads++;
-				bucket = readBucket(bucketId);
-			}
-			if (bucket == null) {
-				return false;
-			}
+	private boolean placeExpiredBlockOnPath(Bucket[] path, int leaf, Block candidate) {
+		for (Bucket bucket : path) {
 			for (Block slot : bucket.getBlocks()) {
-				if (slot.getIndex() == target.getIndex()) {
-					slot.setLeaf_id(leaf);
-					slot.setData(target.getData());
-					if (writeBucket(bucketId, bucket)) {
-						stash.remove_by_index(target.getIndex());
-						logLshSingleEvict(target, leaf, bucketId);
-						return true;
-					}
-					return false;
-				}
 				if (slot.getIndex() == -1) {
+					slot.setIndex(candidate.getIndex());
 					slot.setLeaf_id(leaf);
-					slot.setIndex(target.getIndex());
-					slot.setData(target.getData());
-					if (writeBucket(bucketId, bucket)) {
-						stash.remove_by_index(target.getIndex());
-						logLshSingleEvict(target, leaf, bucketId);
-						return true;
-					}
-					return false;
+					System.arraycopy(candidate.getData(), 0, slot.getData(), 0, Configs.BLOCK_DATA_LEN);
+					return true;
 				}
 			}
 		}
 		return false;
-	}
-
-	/** Find a bucket in the path just read and written; the array is leaf-to-root. */
-	private Bucket findReusablePathBucket(int bucketId, int pathLeaf, Bucket[] pathBuckets) {
-		if (pathBuckets == null || pathLeaf < 0) {
-			return null;
-		}
-		int pathIndex = 0;
-		for (int node = pathLeaf; node >= 0; node = (node - 1) >> 1, pathIndex++) {
-			if (node == bucketId) {
-				return pathIndex < pathBuckets.length ? pathBuckets[pathIndex] : null;
-			}
-			if (node == 0) {
-				break;
-			}
-		}
-		return null;
-	}
-
-	/** Return bucket IDs from the global root down to the assigned leaf. */
-	private List<Integer> pathFromRootToLeaf(int leaf) {
-		List<Integer> path = new ArrayList<Integer>();
-		for (int node = leaf; node >= 0; node = (node - 1) >> 1) {
-			path.add(node);
-			if (node == 0) break;
-		}
-		Collections.reverse(path);
-		return path;
 	}
 
 	/** Build a leaf-to-root wire-format path, filling buckets in root-to-leaf priority. */
@@ -509,29 +331,6 @@ public class Client implements ClientInterface{
 			buckets[pathIndex] = new Bucket(bucketBlocks);
 		}
 		return buckets;
-	}
-
-	private Bucket readBucket(int bucketId) {
-		byte[] idBytes = Ints.toByteArray(bucketId);
-		byte[] header = MessageUtility.createMessageHeaderBytes(
-				MessageUtility.ORAM_READBUCKET, idBytes.length);
-		byte[] response = sendAndGetMessage(
-				ByteBuffer.wrap(Bytes.concat(header, idBytes)), MessageUtility.ORAM_READBUCKET);
-		if (response == null || response.length == 0) {
-			return null;
-		}
-		return seria.bucketFromSerializable(response);
-	}
-
-	private boolean writeBucket(int bucketId, Bucket bucket) {
-		byte[] idBytes = Ints.toByteArray(bucketId);
-		byte[] bucketBytes = seria.bucketSerializable(bucket);
-		byte[] body = Bytes.concat(idBytes, bucketBytes);
-		byte[] header = MessageUtility.createMessageHeaderBytes(
-				MessageUtility.ORAM_WRITEBUCKET, body.length);
-		byte[] response = sendAndGetMessage(
-				ByteBuffer.wrap(Bytes.concat(header, body)), MessageUtility.ORAM_WRITEBUCKET);
-		return response != null && response.length > 0 && response[0] == (byte) 1;
 	}
 
 	private String hashForBlock(int blockIndex, byte[] data) {
@@ -830,17 +629,6 @@ public class Client implements ClientInterface{
 				+ " location=stash");
 	}
 
-	private void logLshSingleEvict(Block block, int leaf, int bucketId) {
-		if (!Boolean.getBoolean("pathoram.lsh.debug")) {
-			return;
-		}
-		System.out.println("[LSH-SINGLE-EVICT] blockId=" + block.getIndex()
-				+ " assignedLeaf=" + leaf
-				+ " assignedPath=" + pathString(leaf)
-				+ " storedBucket=" + bucketId
-				+ " location=server");
-	}
-
 	private String pathString(int leaf) {
 		List<Integer> nodes = new ArrayList<Integer>();
 		for (int node = leaf; node >= 0; node = (node - 1) >> 1) {
@@ -853,65 +641,35 @@ public class Client implements ClientInterface{
 		return nodes.toString().replace(", ", "->").replace("[", "").replace("]", "");
 	}
 
-	private void writePathFromStash(int pathID) {
-		writePathFromStash(pathID, -1);
-	}
-
-	private void writePathFromStash(int pathID, int preferredBlockIndex) {
-		writePathFromStash(pathID, preferredBlockIndex, -1);
-	}
-
-	private void writePathFromStashForLeaf(int pathID, int preferredBlockIndex) {
-		writePathFromStash(pathID, preferredBlockIndex, pathID);
-	}
-
-	private void writePathFromStash(int pathID, int preferredBlockIndex, int requiredLeaf) {
-		Bucket[] bucketList = new Bucket[Configs.HEIGHT];
-		int count = 0;
-		for (int bucketId = pathID; bucketId >= 0; bucketId = (bucketId - 1) >> 1) {
-			Block[] blocks = requiredLeaf < 0
-					? stash.remove_by_bucket(bucketId, preferredBlockIndex)
-					: stash.remove_by_bucket_for_leaf(bucketId, requiredLeaf, preferredBlockIndex);
-			ArrayList<Block> bucketBlocks = new ArrayList<Block>(Configs.Z);
-			for (int i = 0; i < Configs.Z; i++) {
-				bucketBlocks.add(blocks[i]);
-			}
-			bucketList[count++] = new Bucket(bucketBlocks);
-			if (bucketId == 0) {
-				break;
-			}
-		}
-		writePath(pathID, bucketList);
-	}
-	
 	@Override
 	public void readPath(int pathID) {
-		// TODO Auto-generated method stub
+		Bucket[] path = readPathBuckets(pathID);
+		for (Bucket bucket : path) {
+			for (Block block : bucket.getBlocks()) {
+				if (block.getIndex() != -1) stash.add(block);
+			}
+		}
+	}
+
+	/** Read a complete path without changing the stash; buckets are leaf-to-root. */
+	private Bucket[] readPathBuckets(int pathID) {
 		byte[] pathIdBytes = Ints.toByteArray(pathID);
 		byte[] header = MessageUtility.createMessageHeaderBytes(MessageUtility.ORAM_READPATH,
 				pathIdBytes.length);
 		ByteBuffer requestBuffer = ByteBuffer.wrap(Bytes.concat(header, pathIdBytes));
 		byte[] responseBytes = sendAndGetMessage(requestBuffer, MessageUtility.ORAM_READPATH);
-		int startIndex = 0;
-		int bucket_bytes_len = (4+4+Configs.BLOCK_DATA_LEN)*Configs.Z;
-		for(int i=0;i<Configs.HEIGHT;i++){
-			//recovery bucket from the response byte array
-			byte[] bucket_bytes = Arrays.copyOfRange(
-					responseBytes, startIndex, startIndex+bucket_bytes_len);
-			startIndex += bucket_bytes_len;
-			Bucket bucket = seria.bucketFromSerializable(bucket_bytes);
-			ArrayList<Block> blocks = bucket.getBlocks();
-			for(Block blk:blocks){
-				//add real block to the stash
-				if(blk.getIndex() != -1){
-					stash.add(blk);
-				}
-			}
+		int bucketBytesLength = (4 + 4 + Configs.BLOCK_DATA_LEN) * Configs.Z;
+		Bucket[] path = new Bucket[Configs.HEIGHT];
+		for (int i = 0; i < Configs.HEIGHT; i++) {
+			int start = i * bucketBytesLength;
+			byte[] bucketBytes = Arrays.copyOfRange(responseBytes, start, start + bucketBytesLength);
+			path[i] = seria.bucketFromSerializable(bucketBytes);
 		}
 		pathIdBytes = null;
 		header = null;
 		requestBuffer = null;
 		responseBytes = null;
+		return path;
 	}
 
 	@Override
@@ -1170,10 +928,7 @@ public class Client implements ClientInterface{
 				+ " serverReads=" + client.getServerReadCount()
 				+ " singleEvictAttempts=" + client.getSingleEvictAttempts()
 				+ " singleEvictSuccesses=" + client.getSingleEvictSuccesses()
-				+ " singleEvictBucketReads=" + client.getSingleEvictBucketReads()
-				+ " singleEvictBucketReuses=" + client.getSingleEvictBucketReuses()
-				+ " singleEvictBatchRequests=" + client.getSingleEvictBatchRequests()
-				+ " fallbackPathEvicts=" + client.getFallbackPathEvictCount()
+				+ " singleEvictPathRequests=" + client.getSingleEvictPathRequests()
 				+ " stashSize=" + client.stash.size()
 				+ " dataMismatches=" + dataMismatches);
 		client.close();
