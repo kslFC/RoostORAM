@@ -55,6 +55,7 @@ public class Client implements ClientInterface{
 		boolean evictPhase;
 		int stashBefore;
 		int stashAfter;
+		int expiredOnNormalPath;
 		int expiredCandidates;
 		int evictedBlocks;
 		int mainPathReads;
@@ -65,6 +66,7 @@ public class Client implements ClientInterface{
 		long mainPathWriteNs;
 		long evictPathReadNs;
 		long evictPathWriteNs;
+		long agingNs;
 		long delayedEvictNs;
 	}
 	
@@ -205,17 +207,19 @@ public class Client implements ClientInterface{
 				stash.updataBlock(b);//update block path id
 			}
 		}
+		if (op == Operation.READ && useReadCache) {
+			ageStashForRead(blockIndex);
+		}
 		// Cache hits do not read the path, so writing a path based on stash alone
 		// would overwrite blocks that were already on the server. Keep those blocks
 		// cached until a future READ miss provides the complete path to rebuild.
 		if (cacheHit) {
-			// Age the delay on every READ, but evict only when a cache miss already
-			// requires a server round trip.
-			delayed_single_evict_after_access(blockIndex, false);
+			// Eviction stays on cache misses; this hit only ages other stash blocks.
 			finishReadDiagnostic();
 			return returndata;
 		}
 		// get blocks from client stash to proper bucket
+		int stashBeforeWriteback = activeReadDiagnostic == null ? 0 : stash.size();
 		Bucket[] bucket_list;
 		if (useLshLeafAssignment && op == Operation.READ) {
 			// Prefer every eligible shared ancestor above the subcluster; if those
@@ -237,11 +241,17 @@ public class Client implements ClientInterface{
 				if (pos_run == 0) break;
 			}
 		}
+		if (activeReadDiagnostic != null && op == Operation.READ
+				&& (useReadCache || useLshLeafAssignment)) {
+			activeReadDiagnostic.expiredOnNormalPath = stashBeforeWriteback - stash.size();
+		}
 		
 		//write path
 		writePath(position, bucket_list);
 		if (op == Operation.READ && (useReadCache || useLshLeafAssignment)) {
-			delayed_single_evict_after_access(blockIndex, true);
+			// Preserve the existing ordering in the non-cache LSH mode.
+			if (!useReadCache) ageStashForRead(blockIndex);
+			delayed_single_evict_after_access(blockIndex);
 		}
 		bucket_list = null;
 		if (op == Operation.READ) finishReadDiagnostic();
@@ -292,15 +302,20 @@ public class Client implements ClientInterface{
 		return lshClusterCount;
 	}
 
-	/** Age stash blocks on each READ; perform delayed eviction only on a cache miss. */
-	private void delayed_single_evict_after_access(int accessedBlockIndex, boolean cacheMiss) {
+	/** Age other stash blocks exactly once for this READ. */
+	private void ageStashForRead(int accessedBlockIndex) {
+		ReadDiagnostic diagnostic = activeReadDiagnostic;
+		long startNs = diagnostic == null ? 0L : System.nanoTime();
+		stash.decrementEvictCountsExcept(accessedBlockIndex);
+		if (diagnostic != null) diagnostic.agingNs = System.nanoTime() - startNs;
+	}
+
+	/** Evict expired blocks still in the stash after the normal path writeback. */
+	private void delayed_single_evict_after_access(int accessedBlockIndex) {
 		ReadDiagnostic diagnostic = activeReadDiagnostic;
 		long startNs = diagnostic == null ? 0L : System.nanoTime();
 		if (diagnostic != null) diagnostic.evictPhase = true;
 		try {
-			stash.decrementEvictCountsExcept(accessedBlockIndex);
-			if (!cacheMiss) return;
-
 			List<Block> candidates = stash.expiredBlocks(accessedBlockIndex, Collections.emptySet(),
 					Configs.MAX_SINGLE_EVICT_PER_ACCESS);
 			if (diagnostic != null) diagnostic.expiredCandidates = candidates.size();
@@ -1018,12 +1033,14 @@ public class Client implements ClientInterface{
 		int normalPathWrites = 0;
 		int evictPathReads = 0;
 		int evictPathWrites = 0;
+		int expiredOnNormalPath = 0;
 		long hitNs = 0L;
 		long missNs = 0L;
 		long normalReadNs = 0L;
 		long normalWriteNs = 0L;
 		long evictReadNs = 0L;
 		long evictWriteNs = 0L;
+		long agingNs = 0L;
 		long evictCpuNs = 0L;
 		long otherNs = 0L;
 		for (int i = 0; i < readLatenciesNs.length; i++) {
@@ -1032,7 +1049,7 @@ public class Client implements ClientInterface{
 			long thisEvictCpuNs = Math.max(0L, diagnostic.delayedEvictNs
 					- diagnostic.evictPathReadNs - diagnostic.evictPathWriteNs);
 			long thisOtherNs = Math.max(0L, totalNs - diagnostic.mainPathReadNs
-					- diagnostic.mainPathWriteNs - diagnostic.delayedEvictNs);
+					- diagnostic.mainPathWriteNs - diagnostic.agingNs - diagnostic.delayedEvictNs);
 			if (diagnostic.cacheHit) {
 				hits++;
 				hitNs += totalNs;
@@ -1044,10 +1061,12 @@ public class Client implements ClientInterface{
 			normalPathWrites += diagnostic.mainPathWrites;
 			evictPathReads += diagnostic.evictPathReads;
 			evictPathWrites += diagnostic.evictPathWrites;
+			expiredOnNormalPath += diagnostic.expiredOnNormalPath;
 			normalReadNs += diagnostic.mainPathReadNs;
 			normalWriteNs += diagnostic.mainPathWriteNs;
 			evictReadNs += diagnostic.evictPathReadNs;
 			evictWriteNs += diagnostic.evictPathWriteNs;
+			agingNs += diagnostic.agingNs;
 			evictCpuNs += thisEvictCpuNs;
 			otherNs += thisOtherNs;
 			System.out.println("[READ-DIAG] op=" + (i + 1)
@@ -1058,6 +1077,8 @@ public class Client implements ClientInterface{
 					+ " normalPathWrites=" + diagnostic.mainPathWrites
 					+ " normalReadMs=" + formatMs(diagnostic.mainPathReadNs)
 					+ " normalWriteMs=" + formatMs(diagnostic.mainPathWriteNs)
+					+ " agingMs=" + formatMs(diagnostic.agingNs)
+					+ " expiredOnNormalPath=" + diagnostic.expiredOnNormalPath
 					+ " expiredCandidates=" + diagnostic.expiredCandidates
 					+ " evictedBlocks=" + diagnostic.evictedBlocks
 					+ " evictPathReads=" + diagnostic.evictPathReads
@@ -1077,10 +1098,12 @@ public class Client implements ClientInterface{
 				+ " normalPathWrites=" + normalPathWrites
 				+ " evictPathReads=" + evictPathReads
 				+ " evictPathWrites=" + evictPathWrites
+				+ " expiredOnNormalPath=" + expiredOnNormalPath
 				+ " normalReadMs=" + formatMs(normalReadNs)
 				+ " normalWriteMs=" + formatMs(normalWriteNs)
 				+ " evictReadMs=" + formatMs(evictReadNs)
 				+ " evictWriteMs=" + formatMs(evictWriteNs)
+				+ " agingMs=" + formatMs(agingNs)
 				+ " evictCpuMs=" + formatMs(evictCpuNs)
 				+ " otherMs=" + formatMs(otherNs));
 	}
