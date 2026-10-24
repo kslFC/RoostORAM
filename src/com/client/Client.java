@@ -45,6 +45,28 @@ public class Client implements ClientInterface{
 	private int singleEvictPathRequests;
 	private int lshAssignmentCount;
 	private int lshClusterCount;
+	private final boolean readDiagnosticsEnabled = Boolean.getBoolean("pathoram.readDiagnostics");
+	private final List<ReadDiagnostic> readDiagnostics = new ArrayList<ReadDiagnostic>();
+	private ReadDiagnostic activeReadDiagnostic;
+
+	private static final class ReadDiagnostic {
+		int blockIndex;
+		boolean cacheHit;
+		boolean evictPhase;
+		int stashBefore;
+		int stashAfter;
+		int expiredCandidates;
+		int evictedBlocks;
+		int mainPathReads;
+		int mainPathWrites;
+		int evictPathReads;
+		int evictPathWrites;
+		long mainPathReadNs;
+		long mainPathWriteNs;
+		long evictPathReadNs;
+		long evictPathWriteNs;
+		long delayedEvictNs;
+	}
 	
 	protected InetSocketAddress serverAddress;
 	protected AsynchronousChannelGroup mThreadGroup;
@@ -124,6 +146,11 @@ public class Client implements ClientInterface{
 		boolean cacheHit = false;
 		if (op == Operation.READ) {
 			readCount++;
+			if (readDiagnosticsEnabled) {
+				activeReadDiagnostic = new ReadDiagnostic();
+				activeReadDiagnostic.blockIndex = blockIndex;
+				activeReadDiagnostic.stashBefore = stash.size();
+			}
 		}
 		
 		//get path id
@@ -142,6 +169,7 @@ public class Client implements ClientInterface{
 		if (b != null) {
 			cacheHit = true;
 			cacheHitCount++;
+			if (activeReadDiagnostic != null) activeReadDiagnostic.cacheHit = true;
 		} else {
 			if (op == Operation.READ) {
 				serverReadCount++;
@@ -184,6 +212,7 @@ public class Client implements ClientInterface{
 			// Age the delay on every READ, but evict only when a cache miss already
 			// requires a server round trip.
 			delayed_single_evict_after_access(blockIndex, false);
+			finishReadDiagnostic();
 			return returndata;
 		}
 		// get blocks from client stash to proper bucket
@@ -215,8 +244,16 @@ public class Client implements ClientInterface{
 			delayed_single_evict_after_access(blockIndex, true);
 		}
 		bucket_list = null;
+		if (op == Operation.READ) finishReadDiagnostic();
 		
 		return returndata;
+	}
+
+	private void finishReadDiagnostic() {
+		if (activeReadDiagnostic == null) return;
+		activeReadDiagnostic.stashAfter = stash.size();
+		readDiagnostics.add(activeReadDiagnostic);
+		activeReadDiagnostic = null;
 	}
 
 	public int getReadCount() {
@@ -257,16 +294,25 @@ public class Client implements ClientInterface{
 
 	/** Age stash blocks on each READ; perform delayed eviction only on a cache miss. */
 	private void delayed_single_evict_after_access(int accessedBlockIndex, boolean cacheMiss) {
-		stash.decrementEvictCountsExcept(accessedBlockIndex);
+		ReadDiagnostic diagnostic = activeReadDiagnostic;
+		long startNs = diagnostic == null ? 0L : System.nanoTime();
+		if (diagnostic != null) diagnostic.evictPhase = true;
+		try {
+			stash.decrementEvictCountsExcept(accessedBlockIndex);
+			if (!cacheMiss) return;
 
-		if (!cacheMiss) {
-			return;
+			List<Block> candidates = stash.expiredBlocks(accessedBlockIndex, Collections.emptySet(),
+					Configs.MAX_SINGLE_EVICT_PER_ACCESS);
+			if (diagnostic != null) diagnostic.expiredCandidates = candidates.size();
+			int successesBefore = singleEvictSuccesses;
+			evictExpiredBlocksByLeaf(candidates);
+			if (diagnostic != null) diagnostic.evictedBlocks = singleEvictSuccesses - successesBefore;
+		} finally {
+			if (diagnostic != null) {
+				diagnostic.delayedEvictNs = System.nanoTime() - startNs;
+				diagnostic.evictPhase = false;
+			}
 		}
-
-		List<Block> candidates = stash.expiredBlocks(accessedBlockIndex, Collections.emptySet(),
-				Configs.MAX_SINGLE_EVICT_PER_ACCESS);
-		evictExpiredBlocksByLeaf(candidates);
-
 	}
 
 	private void evictExpiredBlocksByLeaf(List<Block> candidates) {
@@ -653,6 +699,7 @@ public class Client implements ClientInterface{
 
 	/** Read a complete path without changing the stash; buckets are leaf-to-root. */
 	private Bucket[] readPathBuckets(int pathID) {
+		long startNs = activeReadDiagnostic == null ? 0L : System.nanoTime();
 		byte[] pathIdBytes = Ints.toByteArray(pathID);
 		byte[] header = MessageUtility.createMessageHeaderBytes(MessageUtility.ORAM_READPATH,
 				pathIdBytes.length);
@@ -669,12 +716,14 @@ public class Client implements ClientInterface{
 		header = null;
 		requestBuffer = null;
 		responseBytes = null;
+		recordPathIo(true, startNs);
 		return path;
 	}
 
 	@Override
 	public void writePath(int pathID, Bucket[] bucket_list) {
 		// TODO Auto-generated method stub
+		long startNs = activeReadDiagnostic == null ? 0L : System.nanoTime();
 		byte[] pathIdBytes = Ints.toByteArray(pathID);
 		byte[][] pathBytes = new byte[Configs.HEIGHT][];
 		for(int i=0;i<Configs.HEIGHT;i++){
@@ -697,6 +746,28 @@ public class Client implements ClientInterface{
 		header = null;
 		requestBuffer = null;
 		responseBytes = null;
+		recordPathIo(false, startNs);
+	}
+
+	private void recordPathIo(boolean read, long startNs) {
+		ReadDiagnostic diagnostic = activeReadDiagnostic;
+		if (diagnostic == null) return;
+		long elapsedNs = System.nanoTime() - startNs;
+		if (diagnostic.evictPhase) {
+			if (read) {
+				diagnostic.evictPathReads++;
+				diagnostic.evictPathReadNs += elapsedNs;
+			} else {
+				diagnostic.evictPathWrites++;
+				diagnostic.evictPathWriteNs += elapsedNs;
+			}
+		} else if (read) {
+			diagnostic.mainPathReads++;
+			diagnostic.mainPathReadNs += elapsedNs;
+		} else {
+			diagnostic.mainPathWrites++;
+			diagnostic.mainPathWriteNs += elapsedNs;
+		}
 	}
 	
 	@Override
@@ -908,6 +979,7 @@ public class Client implements ClientInterface{
 		}
 		long[] sortedReadLatenciesNs = Arrays.copyOf(readLatenciesNs, readLatenciesNs.length);
 		Arrays.sort(sortedReadLatenciesNs);
+		if (client.readDiagnosticsEnabled) printReadDiagnostics(client, readLatenciesNs);
 		System.out.println("[SUMMARY] mode=" + mode
 				+ " lshClusters=" + client.getLshClusterCount()
 				+ " lshAssignments=" + client.getLshAssignmentCount()
@@ -932,6 +1004,89 @@ public class Client implements ClientInterface{
 				+ " stashSize=" + client.stash.size()
 				+ " dataMismatches=" + dataMismatches);
 		client.close();
+	}
+
+	private static void printReadDiagnostics(Client client, long[] readLatenciesNs) {
+		if (client.readDiagnostics.size() != readLatenciesNs.length) {
+			System.out.println("[READ-DIAG-ERROR] recorded=" + client.readDiagnostics.size()
+					+ " expected=" + readLatenciesNs.length);
+			return;
+		}
+		int hits = 0;
+		int misses = 0;
+		int normalPathReads = 0;
+		int normalPathWrites = 0;
+		int evictPathReads = 0;
+		int evictPathWrites = 0;
+		long hitNs = 0L;
+		long missNs = 0L;
+		long normalReadNs = 0L;
+		long normalWriteNs = 0L;
+		long evictReadNs = 0L;
+		long evictWriteNs = 0L;
+		long evictCpuNs = 0L;
+		long otherNs = 0L;
+		for (int i = 0; i < readLatenciesNs.length; i++) {
+			ReadDiagnostic diagnostic = client.readDiagnostics.get(i);
+			long totalNs = readLatenciesNs[i];
+			long thisEvictCpuNs = Math.max(0L, diagnostic.delayedEvictNs
+					- diagnostic.evictPathReadNs - diagnostic.evictPathWriteNs);
+			long thisOtherNs = Math.max(0L, totalNs - diagnostic.mainPathReadNs
+					- diagnostic.mainPathWriteNs - diagnostic.delayedEvictNs);
+			if (diagnostic.cacheHit) {
+				hits++;
+				hitNs += totalNs;
+			} else {
+				misses++;
+				missNs += totalNs;
+			}
+			normalPathReads += diagnostic.mainPathReads;
+			normalPathWrites += diagnostic.mainPathWrites;
+			evictPathReads += diagnostic.evictPathReads;
+			evictPathWrites += diagnostic.evictPathWrites;
+			normalReadNs += diagnostic.mainPathReadNs;
+			normalWriteNs += diagnostic.mainPathWriteNs;
+			evictReadNs += diagnostic.evictPathReadNs;
+			evictWriteNs += diagnostic.evictPathWriteNs;
+			evictCpuNs += thisEvictCpuNs;
+			otherNs += thisOtherNs;
+			System.out.println("[READ-DIAG] op=" + (i + 1)
+					+ " block=" + diagnostic.blockIndex
+					+ " cacheHit=" + diagnostic.cacheHit
+					+ " totalMs=" + formatMs(totalNs)
+					+ " normalPathReads=" + diagnostic.mainPathReads
+					+ " normalPathWrites=" + diagnostic.mainPathWrites
+					+ " normalReadMs=" + formatMs(diagnostic.mainPathReadNs)
+					+ " normalWriteMs=" + formatMs(diagnostic.mainPathWriteNs)
+					+ " expiredCandidates=" + diagnostic.expiredCandidates
+					+ " evictedBlocks=" + diagnostic.evictedBlocks
+					+ " evictPathReads=" + diagnostic.evictPathReads
+					+ " evictPathWrites=" + diagnostic.evictPathWrites
+					+ " evictReadMs=" + formatMs(diagnostic.evictPathReadNs)
+					+ " evictWriteMs=" + formatMs(diagnostic.evictPathWriteNs)
+					+ " evictCpuMs=" + formatMs(thisEvictCpuNs)
+					+ " otherMs=" + formatMs(thisOtherNs)
+					+ " stashBefore=" + diagnostic.stashBefore
+					+ " stashAfter=" + diagnostic.stashAfter);
+		}
+		System.out.println("[DIAG-SUMMARY] hits=" + hits
+				+ " misses=" + misses
+				+ " hitMeanMs=" + formatMs(hits == 0 ? 0L : hitNs / hits)
+				+ " missMeanMs=" + formatMs(misses == 0 ? 0L : missNs / misses)
+				+ " normalPathReads=" + normalPathReads
+				+ " normalPathWrites=" + normalPathWrites
+				+ " evictPathReads=" + evictPathReads
+				+ " evictPathWrites=" + evictPathWrites
+				+ " normalReadMs=" + formatMs(normalReadNs)
+				+ " normalWriteMs=" + formatMs(normalWriteNs)
+				+ " evictReadMs=" + formatMs(evictReadNs)
+				+ " evictWriteMs=" + formatMs(evictWriteNs)
+				+ " evictCpuMs=" + formatMs(evictCpuNs)
+				+ " otherMs=" + formatMs(otherNs));
+	}
+
+	private static String formatMs(long nanos) {
+		return String.format(java.util.Locale.ROOT, "%.3f", nanosToMillis(nanos));
 	}
 
 	private static byte[] loadBinAsBlockData(Path path) throws IOException {

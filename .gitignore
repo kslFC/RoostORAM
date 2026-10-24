@@ -3,6 +3,7 @@ models/GoogleNews-vectors-negative300.bin
 
 # Local build outputs and macOS metadata.
 *.class
+!bin/com/client/Client$ReadDiagnostic.class
 .DS_Store
 
 # Runtime ORAM storage.
