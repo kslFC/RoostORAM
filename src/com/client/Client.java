@@ -750,13 +750,7 @@ public class Client implements ClientInterface {
         if (block != null && op == OPERATION.ORAM_ACCESS_READ && useCache) {
             lastAccessStashHit = true;
             stashHitCount++;
-            System.out.println("[STASH-HIT] blockIndex=" + blockIndex
-                    + " leaf=" + block.getLeaf_id());
         } else if (op == OPERATION.ORAM_ACCESS_READ) {
-            if (block != null) {
-                System.out.println("[CACHE-BYPASS] blockIndex=" + blockIndex
-                        + " leaf=" + block.getLeaf_id());
-            }
             serverReadCount++;
             if (useLshLeafAssignment) {
 
@@ -805,15 +799,8 @@ public class Client implements ClientInterface {
                     }
                     position_new = chooseLeafFromHashOrRandom(readHash);
                     leafAssignmentNanos += System.nanoTime() - phaseStart;
-                    System.out.println("[LSH-READ] blockIndex=" + blockIndex
-                            + " oldLeaf=" + position
-                            + " hash=" + readHash
-                            + " newLeaf=" + position_new);
                 } else {
                     position_new = math.getRandomLeaf() + Configs.LEAF_START;
-                    System.out.println("[BASELINE-READ] blockIndex=" + blockIndex
-                            + " oldLeaf=" + position
-                            + " newLeaf=" + position_new);
                 }
 
                 position_map[blockIndex] = position_new;
@@ -1131,11 +1118,6 @@ public class Client implements ClientInterface {
         batchEvictedBlocks += removed;
         batchEvictBucketReads += bucketReads;
         batchEvictBucketWrites += bucketWrites;
-        System.out.println("[BATCH-SINGLE-EVICT] candidates=" + candidates.size()
-                + " blocks=" + removed
-                + " bucketReads=" + bucketReads
-                + " bucketWrites=" + bucketWrites
-                + " stashSize=" + stash.size());
     }
 
     /** Returns the root bucket of the LSH prefix containing the given leaf. */
@@ -1184,7 +1166,6 @@ public class Client implements ClientInterface {
             int effectiveReadCounter = meta_list[i].getRead_counter()
                     + (metadataCapturedBeforeRead ? 1 : 0);
             if (effectiveReadCounter >= (Configs.DUMMY_BLOCK_COUNT - 2)) {
-                System.out.println("[BUCKET-REFRESH] pos=" + pos_run);
                 bucketRefreshAttempts++;
                 if (refresh_bucket_preserving_valid_blocks(pos_run)) {
                     bucketRefreshSuccesses++;
@@ -1270,7 +1251,6 @@ public class Client implements ClientInterface {
 
         for (int pos_run = pathID, i = 0; pos_run >= 0; pos_run = (pos_run - 1) >> 1, i++) {
             if (meta_list[i].getRead_counter() >= (Configs.DUMMY_BLOCK_COUNT - 2)) {
-                System.out.println("early reshuffle in pos " + pos_run);
                 baselineEarlyReshuffleBucketCount++;
                 read_bucket(pos_run);
                 write_bucket(pos_run);
