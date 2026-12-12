@@ -47,75 +47,6 @@ public class Client implements ClientInterface {
 
     private static int requestID = 0;
 
-
-
-
-
-    private static volatile ExperimentMetrics lastExperimentMetrics;
-
-    private static final class ExperimentMetrics {
-        final String mode;
-        final boolean useLsh;
-        final boolean useCache;
-        final long accessSeed;
-        final long oramSeed;
-        final int transitions;
-        final int totalReads;
-        final int stashHits;
-        final int serverReads;
-        final double totalReadMs;
-        final double meanReadMs;
-        final double medianReadMs;
-        final double p95ReadMs;
-        final double p99ReadMs;
-        final double stashHitRate;
-        final double hitMeanMs;
-        final double missMeanMs;
-        final long measuredPhaseNs;
-        final long otherNs;
-        final int[] requestCounts;
-        final int bucketFileReads;
-        final int bucketFileWrites;
-        final int[] groupReadCounts;
-        final int[] groupStashHitCounts;
-        final double[] groupHitRates;
-
-        ExperimentMetrics(String mode, boolean useLsh, boolean useCache,
-                long accessSeed, long oramSeed, int transitions,
-                int totalReads, int stashHits, int serverReads,
-                double totalReadMs, double meanReadMs, double medianReadMs,
-                double p95ReadMs, double p99ReadMs, double stashHitRate,
-                double hitMeanMs, double missMeanMs, long measuredPhaseNs, long otherNs,
-                int[] requestCounts, int bucketFileReads, int bucketFileWrites,
-                int[] groupReadCounts, int[] groupStashHitCounts, double[] groupHitRates) {
-            this.mode = mode;
-            this.useLsh = useLsh;
-            this.useCache = useCache;
-            this.accessSeed = accessSeed;
-            this.oramSeed = oramSeed;
-            this.transitions = transitions;
-            this.totalReads = totalReads;
-            this.stashHits = stashHits;
-            this.serverReads = serverReads;
-            this.totalReadMs = totalReadMs;
-            this.meanReadMs = meanReadMs;
-            this.medianReadMs = medianReadMs;
-            this.p95ReadMs = p95ReadMs;
-            this.p99ReadMs = p99ReadMs;
-            this.stashHitRate = stashHitRate;
-            this.hitMeanMs = hitMeanMs;
-            this.missMeanMs = missMeanMs;
-            this.measuredPhaseNs = measuredPhaseNs;
-            this.otherNs = otherNs;
-            this.requestCounts = Arrays.copyOf(requestCounts, requestCounts.length);
-            this.bucketFileReads = bucketFileReads;
-            this.bucketFileWrites = bucketFileWrites;
-            this.groupReadCounts = Arrays.copyOf(groupReadCounts, groupReadCounts.length);
-            this.groupStashHitCounts = Arrays.copyOf(groupStashHitCounts, groupStashHitCounts.length);
-            this.groupHitRates = Arrays.copyOf(groupHitRates, groupHitRates.length);
-        }
-    }
-
     protected InetSocketAddress serverAddress;
     protected AsynchronousChannelGroup mThreadGroup;
     protected AsynchronousSocketChannel mChannel;
@@ -1341,20 +1272,6 @@ public class Client implements ClientInterface {
         return nanos / 1_000_000.0;
     }
 
-    private static double medianMillis(long[] sortedNanos) {
-        int n = sortedNanos.length;
-        if ((n & 1) == 1) {
-            return nanosToMillis(sortedNanos[n / 2]);
-        }
-        return nanosToMillis(sortedNanos[n / 2 - 1] + sortedNanos[n / 2]) / 2.0;
-    }
-
-    private static double percentileMillis(long[] sortedNanos, double percentile) {
-        int index = (int) Math.ceil(percentile * sortedNanos.length) - 1;
-        index = Math.max(0, Math.min(index, sortedNanos.length - 1));
-        return nanosToMillis(sortedNanos[index]);
-    }
-
     private static int[][] createContiguousAccessGroups(int blockCount, int groupCount) {
         if (blockCount <= 0 || groupCount <= 0 || blockCount % groupCount != 0) {
             throw new IllegalArgumentException(
@@ -1454,15 +1371,8 @@ public class Client implements ClientInterface {
             }
         }
         int[][] accessGroups = createContiguousAccessGroups(nBlocks, 3);
-        int[] groupReadCount = new int[accessGroups.length];
-        int[] groupStashHitCount = new int[accessGroups.length];
         int transitionCount = 0;
-        long[] readLatenciesNs = new long[readIterations];
-        long[] hitLatenciesNs = new long[readIterations];
-        long[] missLatenciesNs = new long[readIterations];
-        int measuredHitCount = 0;
-        int measuredMissCount = 0;
-
+        long totalReadNs = 0L;
 
         PrintStream resultOut = System.out;
         PrintStream silentOut = new PrintStream(OutputStream.nullOutputStream());
@@ -1528,16 +1438,7 @@ public class Client implements ClientInterface {
 
             long readStartNs = System.nanoTime();
             byte[] data = client.oblivious_access(blockId, OPERATION.ORAM_ACCESS_READ, dummy);
-            long readLatencyNs = System.nanoTime() - readStartNs;
-            readLatenciesNs[t] = readLatencyNs;
-
-            groupReadCount[currentGroup]++;
-            if (client.wasLastAccessStashHit()) {
-                groupStashHitCount[currentGroup]++;
-                hitLatenciesNs[measuredHitCount++] = readLatencyNs;
-            } else {
-                missLatenciesNs[measuredMissCount++] = readLatencyNs;
-            }
+            totalReadNs += System.nanoTime() - readStartNs;
 
             if (data == null) {
                 System.err.println("[READ-ERROR] iter=" + t + " block=" + blockId + " data=null");
@@ -1548,28 +1449,9 @@ public class Client implements ClientInterface {
         silentOut.close();
         System.setOut(resultOut);
 
-        long totalReadNs = 0L;
-        for (long latency : readLatenciesNs) totalReadNs += latency;
-        long[] sortedReadLatenciesNs = Arrays.copyOf(readLatenciesNs, readLatenciesNs.length);
-        Arrays.sort(sortedReadLatenciesNs);
-
-
         double totalReadMs = nanosToMillis(totalReadNs);
-        double meanReadMs = totalReadMs / readIterations;
-        double medianReadMs = medianMillis(sortedReadLatenciesNs);
-        double p95ReadMs = percentileMillis(sortedReadLatenciesNs, 0.95);
-        double p99ReadMs = percentileMillis(sortedReadLatenciesNs, 0.99);
         double stashHitRate = client.getReadCount() == 0 ? 0.0
                 : (double) client.getStashHitCount() / client.getReadCount();
-
-        long hitTotalNs = 0L;
-        for (int i = 0; i < measuredHitCount; i++) hitTotalNs += hitLatenciesNs[i];
-        double hitMeanMs = measuredHitCount == 0 ? 0.0
-                : nanosToMillis(hitTotalNs) / measuredHitCount;
-        long missTotalNs = 0L;
-        for (int i = 0; i < measuredMissCount; i++) missTotalNs += missLatenciesNs[i];
-        double missMeanMs = measuredMissCount == 0 ? 0.0
-                : nanosToMillis(missTotalNs) / measuredMissCount;
 
         long measuredPhaseNs;
         if (useLsh) {
@@ -1602,28 +1484,6 @@ public class Client implements ClientInterface {
                 + prefetchReadRequests * Configs.HEIGHT
                 + writeBucketRequests
                 + client.getBatchEvictBucketWrites();
-
-        double[] groupHitRates = new double[accessGroups.length];
-        for (int groupId = 0; groupId < accessGroups.length; groupId++) {
-            groupHitRates[groupId] = groupReadCount[groupId] == 0 ? 0.0
-                    : (double) groupStashHitCount[groupId] / groupReadCount[groupId];
-        }
-
-        int[] retainedRequestCounts = {
-                getMetaRequests,
-                readBlockRequests,
-                prefetchReadRequests,
-                readBucketRequests,
-                writeBucketRequests,
-                batchSingleEvictRequests
-        };
-        lastExperimentMetrics = new ExperimentMetrics(
-                experimentMode, useLsh, useCache, accessSeed, oramSeed, transitionCount,
-                client.getReadCount(), client.getStashHitCount(), client.getServerReadCount(),
-                totalReadMs, meanReadMs, medianReadMs, p95ReadMs, p99ReadMs, stashHitRate,
-                hitMeanMs, missMeanMs, measuredPhaseNs, otherNs, retainedRequestCounts,
-                bucketFileReads, bucketFileWrites, groupReadCount, groupStashHitCount, groupHitRates);
-
 
         resultOut.println("[LATENCY] totalMs="
                 + String.format(java.util.Locale.ROOT, "%.3f", totalReadMs));
